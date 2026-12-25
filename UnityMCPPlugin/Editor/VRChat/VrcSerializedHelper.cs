@@ -1026,8 +1026,20 @@ namespace UnityMCP.VRChatUtils
                 for (int i = 0; i < count; i++) numbers[i] = ToDouble(list[i]);
                 return numbers;
             }
+            if (value is System.Collections.IDictionary)
+            {
+                var d = ToStringObjectDict(value, $"Expected {count} numbers.");
+                string[] keys = { "x", "y", "z", "w" };
+                for (int i = 0; i < count; i++)
+                {
+                    if (!d.TryGetValue(keys[i], out object comp))
+                        throw new ArgumentException($"Expected key '{keys[i]}' in vector dictionary for {count}-component value.");
+                    numbers[i] = ToDouble(comp);
+                }
+                return numbers;
+            }
             string text = ToText(value);
-            if (text == null) throw new ArgumentException($"Expected {count} numbers (array or comma-separated string).");
+            if (text == null) throw new ArgumentException($"Expected {count} numbers (array, dictionary, or comma-separated string).");
             string[] parts = text.Split(',');
             if (parts.Length != count)
                 throw new ArgumentException($"Expected {count} numbers, got {parts.Length} in '{text}'.");

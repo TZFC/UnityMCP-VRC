@@ -36,7 +36,7 @@ namespace UnityMCP.VRChatUtils
         public static Type AvatarPerformanceType => VrcSerializedHelper.FindType("VRC.SDKBase.Validation.Performance.AvatarPerformance")
                                                      ?? VrcSerializedHelper.FindType("VRC.SDKBase.AvatarPerformance");
 
-        public static bool IsAvatarSdkInstalled => DescriptorType != null || LegacyDescriptorType != null;
+        public static bool IsAvatarSdkInstalled => DescriptorType != null;
 
         private sealed class InspectAvatarRequest
         {
@@ -525,7 +525,7 @@ namespace UnityMCP.VRChatUtils
                     case "AllOn": wdOn.Add(type); break;
                     case "AllOff": wdOff.Add(type); break;
                     case "Mixed": mixed.Add(type); break;
-                    case "SdkDefaultMixed":
+                    case "SdkDefaultOff":
                         if (isUtility) utilityDefaultLayers.Add(type);
                         else runtimeDefaultLayers.Add(type);
                         break;
@@ -539,7 +539,7 @@ namespace UnityMCP.VRChatUtils
 
             if (!customizeAnimationLayers)
             {
-                warnings.Add("VRCAvatarDescriptor.customizeAnimationLayers is false; VRChat ignores serialized custom controllers and uses SDK default layers (which contain mixed WD-On and WD-Off states).");
+                warnings.Add("VRCAvatarDescriptor.customizeAnimationLayers is false; VRChat ignores serialized custom controllers and uses SDK default layers (100% WD-Off in AnimatorController.layers).");
             }
             if (hasMixedWithin)
             {
@@ -551,12 +551,12 @@ namespace UnityMCP.VRChatUtils
             }
             if (wdOn.Count > 0 && runtimeDefaultLayers.Count > 0)
             {
-                warnings.Add($"Cross-layer Write Defaults note: WD-On custom layer(s) ({string.Join(", ", wdOn)}) coexist with VRChat SDK default runtime layer(s) ({string.Join(", ", runtimeDefaultLayers)}) whose built-in controllers mix WD-On and WD-Off states.");
+                warnings.Add($"Cross-layer Write Defaults mismatch: WD-On custom layer(s) ({string.Join(", ", wdOn)}) coexist with VRChat SDK default runtime layer(s) ({string.Join(", ", runtimeDefaultLayers)}), whose active AnimatorController.layers states are WD-Off.");
             }
 
-            var defaultLayersWithMixedSdkWd = new List<string>(runtimeDefaultLayers.Count + utilityDefaultLayers.Count);
-            defaultLayersWithMixedSdkWd.AddRange(runtimeDefaultLayers);
-            defaultLayersWithMixedSdkWd.AddRange(utilityDefaultLayers);
+            var defaultLayersWithSdkWdOff = new List<string>(runtimeDefaultLayers.Count + utilityDefaultLayers.Count);
+            defaultLayersWithSdkWdOff.AddRange(runtimeDefaultLayers);
+            defaultLayersWithSdkWdOff.AddRange(utilityDefaultLayers);
 
             return new Dictionary<string, object>
             {
@@ -566,7 +566,7 @@ namespace UnityMCP.VRChatUtils
                 { "layersMixed", mixed },
                 { "runtimeDefaultLayers", runtimeDefaultLayers },
                 { "utilityDefaultLayers", utilityDefaultLayers },
-                { "defaultLayersWithMixedSdkWd", defaultLayersWithMixedSdkWd },
+                { "defaultLayersWithSdkWdOff", defaultLayersWithSdkWdOff },
                 { "hasMixedWithinController", hasMixedWithin },
                 { "hasCrossLayerMismatch", hasCrossLayerMismatch },
                 { "warnings", warnings }
@@ -598,8 +598,8 @@ namespace UnityMCP.VRChatUtils
                     entry["controllerName"] = ctrlProp != null && ctrlProp.objectReferenceValue != null
                         ? ctrlProp.objectReferenceValue.name
                         : null;
-                    entry["wdConsistency"] = "SdkDefaultMixed";
-                    entry["effectiveWriteDefaults"] = "Mixed (SDK Default; customizeAnimationLayers=false)";
+                    entry["wdConsistency"] = "SdkDefaultOff";
+                    entry["effectiveWriteDefaults"] = "Off (SDK Default; customizeAnimationLayers=false)";
                 }
                 else if (!isDefault && ctrlProp != null && ctrlProp.objectReferenceValue is RuntimeAnimatorController rac)
                 {
@@ -627,8 +627,8 @@ namespace UnityMCP.VRChatUtils
                 {
                     entry["effectiveActive"] = true;
                     entry["controllerName"] = null;
-                    entry["wdConsistency"] = "SdkDefaultMixed";
-                    entry["effectiveWriteDefaults"] = "Mixed (VRChat SDK default controllers contain both WD-On and WD-Off states)";
+                    entry["wdConsistency"] = "SdkDefaultOff";
+                    entry["effectiveWriteDefaults"] = "Off (VRChat SDK default controllers are 100% WD-Off in AnimatorController.layers)";
                 }
 
                 list.Add(entry);
@@ -862,7 +862,7 @@ namespace UnityMCP.VRChatUtils
         {
             long tris = Convert.ToInt64(s["totalTriangleCount"]);
             long bones = Convert.ToInt64(s["boneCount"]);
-            long mats = Convert.ToInt64(s["uniqueMaterialCount"]);
+            long mats = Convert.ToInt64(s["materialSlotCount"]);
             long pbs = Convert.ToInt64(s["physBoneCount"]);
 
             var triR = Rate(tris, 32000, 70000, 70000, 70000);
@@ -884,7 +884,7 @@ namespace UnityMCP.VRChatUtils
         {
             long tris = Convert.ToInt64(s["totalTriangleCount"]);
             long bones = Convert.ToInt64(s["boneCount"]);
-            long mats = Convert.ToInt64(s["uniqueMaterialCount"]);
+            long mats = Convert.ToInt64(s["materialSlotCount"]);
             long pbs = Convert.ToInt64(s["physBoneCount"]);
 
             var triR = Rate(tris, 7500, 10000, 15000, 20000);
