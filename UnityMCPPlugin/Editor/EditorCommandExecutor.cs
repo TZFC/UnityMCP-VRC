@@ -153,10 +153,12 @@ namespace UnityMCP.Editor
                 {
                     assembly = CompileWithCodeDom(code, references);
                 }
-                catch (PlatformNotSupportedException)
+                catch (Exception ex) when (ex is PlatformNotSupportedException ||
+                                           ex is System.ComponentModel.Win32Exception ||
+                                           ex is FileNotFoundException)
                 {
                     UseBundledRoslyn = true;
-                    Debug.Log("[UnityMCP] CodeDom compilation is unavailable under this project's API profile; using the Editor's bundled Roslyn compiler from now on.");
+                    Debug.Log($"[UnityMCP] CodeDom compilation is unavailable ({ex.Message}); using the Editor's bundled Roslyn compiler from now on.");
                     assembly = CompileWithBundledRoslyn(code, references);
                 }
             }
@@ -270,13 +272,31 @@ namespace UnityMCP.Editor
             using (var provider = new Microsoft.CSharp.CSharpCodeProvider())
             {
                 var results = provider.CompileAssemblyFromSource(options, code);
-                if (results.Errors.HasErrors)
+                if (results.Errors.HasErrors || results.CompiledAssembly == null)
                 {
-                    foreach (CompilerError error in results.Errors)
+                    var compilerErrors = results.Errors.Cast<CompilerError>()
+                        .Where(e => !e.IsWarning)
+                        .ToList();
+
+                    // On Windows Unity 2022.3, Mono's CSharpCodeProvider can fail before emitting
+                    // any C# diagnostics (e.g. a lone empty-number, Line <= 0 UTF-8 BOM '\ufeff'
+                    // error or command-line overflow). Treat that as an unusable CodeDom backend
+                    // so CompileAndExecute falls back to the Editor's bundled Roslyn compiler.
+                    bool isInfrastructureFailure = compilerErrors.Count == 0
+                        ? results.CompiledAssembly == null
+                        : compilerErrors.All(e => string.IsNullOrEmpty(e.ErrorNumber) && e.Line <= 0);
+
+                    if (isInfrastructureFailure)
+                    {
+                        throw new PlatformNotSupportedException(
+                            "CodeDom compiler returned a non-diagnostic infrastructure error (e.g. empty/BOM output on Windows Mono).");
+                    }
+
+                    foreach (CompilerError error in compilerErrors)
                     {
                         Debug.LogError($"Error {error.ErrorNumber}: {error.ErrorText}, Line {error.Line}");
                     }
-                    var errors = string.Join("\n", results.Errors.Cast<CompilerError>().Select(e => e.ErrorText));
+                    var errors = string.Join("\n", compilerErrors.Select(e => e.ErrorText));
                     throw new Exception($"Compilation failed:\n{errors}");
                 }
 
@@ -299,7 +319,8 @@ namespace UnityMCP.Editor
                 var sourcePath = Path.Combine(workDir, "EditorCommand.cs");
                 var outPath = Path.Combine(workDir, "EditorCommand.dll");
                 var rspPath = Path.Combine(workDir, "args.rsp");
-                File.WriteAllText(sourcePath, code);
+                var utf8NoBom = new UTF8Encoding(false);
+                File.WriteAllText(sourcePath, code, utf8NoBom);
 
                 // Response file to stay clear of the OS command-line length limit (the reference
                 // list alone is a few hundred paths). -noconfig can't go in a response file, so it
@@ -315,7 +336,7 @@ namespace UnityMCP.Editor
                     rsp.AppendLine($"-r:\"{reference}\"");
                 }
                 rsp.AppendLine($"\"{sourcePath}\"");
-                File.WriteAllText(rspPath, rsp.ToString());
+                File.WriteAllText(rspPath, rsp.ToString(), utf8NoBom);
 
                 var startInfo = new System.Diagnostics.ProcessStartInfo
                 {
