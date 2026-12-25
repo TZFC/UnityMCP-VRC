@@ -4,6 +4,7 @@ import { GetCommandPageTool } from "./GetCommandPageTool.js";
 import { GetEditorStateTool } from "./GetEditorStateTool.js";
 import { GetLogsTool } from "./GetLogsTool.js";
 import { GetObjectDetailsTool } from "./GetObjectDetailsTool.js";
+import { InspectAvatarTool } from "./InspectAvatarTool.js";
 import { ListUnityInstancesTool } from "./ListUnityInstancesTool.js";
 import { SelectUnityInstanceTool } from "./SelectUnityInstanceTool.js";
 import { TakeScreenshotTool } from "./TakeScreenshotTool.js";
@@ -22,6 +23,7 @@ export function getAllTools(): Tool[] {
     new ClearLogsTool(),
     new TakeScreenshotTool(),
     new GetObjectDetailsTool(),
+    new InspectAvatarTool(),
     new GetCommandPageTool(),
   ];
 }

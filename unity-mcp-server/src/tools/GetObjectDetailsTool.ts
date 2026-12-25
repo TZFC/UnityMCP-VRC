@@ -35,7 +35,7 @@ export class GetObjectDetailsTool implements Tool {
     return {
       name: "get_object_details",
       description:
-        "Retrieve detailed information about a GameObject in the active scene: its transform (including world-space lossyScale), tag, layer, active state, immediate children, and per-component fields/properties. Also reports size info that the inspector can't easily give — Renderer world-space bounds, MeshFilter/SkinnedMeshRenderer vertex counts and local bounds, and shared mesh/material names. Note: while the Unity Editor window is unfocused its update loop is throttled, so a call may not complete until you refocus the Editor (or set Preferences > General > Interaction Mode to 'No Throttling').",
+        "Retrieve detailed information about a GameObject in the active scene or a prefab asset: its transform (including world-space lossyScale), tag, layer, active state, immediate children, and per-component fields/properties. Also reports Renderer world-space bounds, MeshFilter/SkinnedMeshRenderer vertex counts and local bounds, and shared mesh/material names. Pass includeSerialized: true to inspect [SerializeField] private fields and [SerializeReference] (ManagedReference) payloads used by VRCFury and Modular Avatar. Note: while the Unity Editor window is unfocused its update loop is throttled, so a call may not complete until you refocus the Editor (or set Preferences > General > Interaction Mode to 'No Throttling').",
       category: "Editor State",
       tags: [
         "unity",
@@ -52,13 +52,27 @@ export class GetObjectDetailsTool implements Tool {
           objectName: {
             type: "string",
             description:
-              "The GameObject to inspect. Accepts a plain name ('Main Camera') or a hierarchy path from a scene root ('SSX_GARI/Props/default').",
+              "The GameObject to inspect. Accepts a plain name ('Main Camera'), a hierarchy path from a scene root ('SSX_GARI/Props/default'), an instance ID ('#12345'), or a prefab asset path ('Assets/Avatars/MyAvatar.prefab').",
           },
           includeInactive: {
             type: "boolean",
             description:
               "Also search disabled/inactive GameObjects (default false). Plain-name lookup of active objects is fastest.",
             default: false,
+          },
+          includeSerialized: {
+            type: "boolean",
+            description:
+              "Also dump each component's Unity SerializedObject properties, including private [SerializeField] fields and [SerializeReference] (ManagedReference) payloads such as VRCFury FeatureModel data (default false).",
+            default: false,
+          },
+          serializedDepth: {
+            type: "number",
+            description:
+              "Maximum recursion depth for serialized property traversal when includeSerialized is true (1-8, default 4).",
+            minimum: 1,
+            maximum: 8,
+            default: 4,
           },
         },
         required: ["objectName"],
@@ -98,13 +112,18 @@ export class GetObjectDetailsTool implements Tool {
     }
 
     const includeInactive = args?.includeInactive === true;
+    const includeSerialized = args?.includeSerialized === true;
+    const serializedDepth =
+      typeof args?.serializedDepth === "number"
+        ? Math.min(8, Math.max(1, Math.round(args.serializedDepth)))
+        : 4;
     const timeoutMs = 60_000;
 
     try {
       // Send to Unity and await its correlated response (matched by request id).
       const details = (await context.unityConnection.sendRequest(
         "getGameObjectDetails",
-        { objectName, includeInactive },
+        { objectName, includeInactive, includeSerialized, serializedDepth },
         timeoutMs,
       )) as ObjectDetails;
 

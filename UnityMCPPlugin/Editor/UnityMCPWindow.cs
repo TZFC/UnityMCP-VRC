@@ -56,6 +56,7 @@ namespace UnityMCP.Editor
 
                 EditorGUILayout.Space(8);
                 DrawLoggingToggle();
+                DrawReadOnlyToggle();
 
                 EditorGUILayout.Space(10);
                 DrawRecentCalls();
@@ -189,6 +190,24 @@ namespace UnityMCP.Editor
             if (updated != current)
             {
                 UnityMCPConnection.IsLoggingEnabled = updated;
+            }
+        }
+
+        private static void DrawReadOnlyToggle()
+        {
+            bool current = UnityMCPConnection.IsReadOnlyMode;
+            bool updated = EditorGUILayout.ToggleLeft(
+                "Read-Only Mode (block execute_editor_command)",
+                current);
+            if (updated != current)
+            {
+                UnityMCPConnection.IsReadOnlyMode = updated;
+            }
+            if (updated)
+            {
+                EditorGUILayout.HelpBox(
+                    "Read-Only Mode is ON: inspection tools work, but execute_editor_command is rejected with HTTP 403.",
+                    MessageType.Warning);
             }
         }
 

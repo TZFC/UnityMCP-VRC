@@ -51,7 +51,7 @@ that's gone.
 | --------------- | ------------------------------------------------------------------------- |
 | client → Unity  | `POST / {"type":"executeEditorCommand","data":{"code":"…"},"authToken":"…"}` |
 | Unity → client  | `200 OK` + the result payload as the JSON body                            |
-| client → Unity  | `POST /` with type `getEditorState` · `takeScreenshot` · `getGameObjectDetails` · `getLogs` · `clearLogs` · `identity` |
+| client → Unity  | `POST /` with type `getEditorState` · `takeScreenshot` · `getGameObjectDetails` · `inspectAvatar` · `getLogs` · `clearLogs` · `identity` |
 | Unity → client  | `401` for a missing/invalid token; `400`/`500` for an unknown type or handler failure |
 | local client → Unity | `GET` / `HEAD /` → generic `{status, server}` health response; any other method → `405` |
 
@@ -136,8 +136,9 @@ receive loops or send locks to manage.
 | `select_unity_instance`  | Sets the default target Editor for the session (calls can override).     |
 | `execute_editor_command` | Compiles and runs LLM-authored C# in the Editor; returns result + logs.  |
 | `get_editor_state`       | Returns Unity/scene/project state on demand (bounded).                   |
-| `get_object_details`     | Returns one GameObject's transform, components, and size/bounds info.    |
-| `get_logs`               | Returns recent Unity console logs from the plugin's buffer.              |
+| `get_object_details`     | Returns one GameObject's transform, components, bounds, and optional `SerializedObject` / `ManagedReference` dump (supports scene, `#instanceId`, `.prefab`). |
+| `inspect_avatar`         | Read-only VRChat Avatar 3.0 audit: Playable Layers/WD, Menu, Parameters + 256-bit budget, Perf, Textures/VRAM, MA 1.x & VRCFury summaries. |
+| `get_logs`               | Returns recent Unity console logs from the plugin's buffer, plus optional `Editor.log` tail fallback. |
 | `clear_logs`             | Clears the plugin's buffered console logs.                               |
 | `take_screenshot`        | Renders the Scene or game camera to a JPEG/PNG image block.              |
 | `get_command_page`       | Fetches a later page of a large result (used automatically).             |
@@ -194,7 +195,11 @@ receive loops or send locks to manage.
 | `EditorUtilities.cs`      | Main-thread queue / `RunOnMainThread`, compile-defer, throttle hint.     |
 | `UnityMCPWindow.cs`       | Debug Window diagnostics panel.                                          |
 | `ScriptTesterWindow.cs`   | Manual command runner for diagnosing C#.                                 |
-| `UdonSharpHelper.cs`      | Generate UdonSharp assets from C# (VRChat).                              |
+| `UdonSharpHelper.cs`      | Generate UdonSharp assets from C# (VRChat Worlds).                      |
+| `VRChat/VrcSerializedHelper.cs` | Zero-dep `TargetContext`, `SerializedProperty` / `ManagedReference` read/write with `Undo`, `Editor.log` tail reader. |
+| `VRChat/VrcAvatarHelper.cs`     | Avatar 3.0 inspection, Playable Layers/WD, 256-bit budget, Texture/VRAM audit, menu/parameter CRUD, Undo-safe backup. |
+| `VRChat/ModularAvatarHelper.cs` | Zero-dep Modular Avatar 1.x inspection and configuration helpers. |
+| `VRChat/VrcFuryHelper.cs`       | Zero-dep VRCFury `[SerializeReference]` `FeatureModel` decoder and property editor. |
 
 **MCP server (`unity-mcp-server/src`)**
 

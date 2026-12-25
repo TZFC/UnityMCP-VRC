@@ -1,3 +1,4 @@
+import { pageText } from "./commandResultCache.js";
 import { LogEntry, Tool, ToolContext, ToolDefinition } from "./types.js";
 
 export class GetLogsTool implements Tool {
@@ -5,7 +6,7 @@ export class GetLogsTool implements Tool {
     return {
       name: "get_logs",
       description:
-        "Retrieve recent Unity console logs (Log, Warning, Error, Exception) from the Unity Editor's log buffer, filtering by type, message or stack-trace substring, timestamp range, and which fields to return. The plugin keeps roughly the last 1000 entries.",
+        "Retrieve recent Unity console logs (Log, Warning, Error, Exception) from the Unity Editor's log buffer, filtering by type, message or stack-trace substring, timestamp range, and which fields to return. Optionally include the tail of Editor.log (survives domain reloads) via includeEditorLog: true. The plugin keeps roughly the last 1000 buffered entries.",
       category: "Debugging",
       tags: ["unity", "editor", "logs", "debugging", "console"],
       inputSchema: {
@@ -48,14 +49,34 @@ export class GetLogsTool implements Tool {
           messageContains: {
             type: "string",
             description:
-              "Filter logs to only include entries where the message contains this string (case-sensitive)",
+              "Filter logs to only include entries where the message contains this string (case-sensitive unless ignoreCase is true)",
             minLength: 1,
           },
           stackTraceContains: {
             type: "string",
             description:
-              "Filter logs to only include entries where the stack trace contains this string (case-sensitive)",
+              "Filter logs to only include entries where the stack trace contains this string (case-sensitive unless ignoreCase is true)",
             minLength: 1,
+          },
+          ignoreCase: {
+            type: "boolean",
+            description:
+              "Perform case-insensitive matching for messageContains and stackTraceContains (default false).",
+            default: false,
+          },
+          includeEditorLog: {
+            type: "boolean",
+            description:
+              "Also return the tail of Unity's Editor.log file (useful for compile/import errors emitted before a domain reload; default false).",
+            default: false,
+          },
+          editorLogMaxLines: {
+            type: "number",
+            description:
+              "Maximum number of tail lines to read from Editor.log when includeEditorLog is true (1-500, default 100).",
+            minimum: 1,
+            maximum: 500,
+            default: 100,
           },
           timestampAfter: {
             type: "string",
@@ -103,24 +124,39 @@ export class GetLogsTool implements Tool {
   }
 
   async execute(args: any, context: ToolContext) {
+    const includeEditorLog = args?.includeEditorLog === true;
+    const editorLogMaxLines =
+      typeof args?.editorLogMaxLines === "number"
+        ? Math.min(500, Math.max(1, Math.round(args.editorLogMaxLines)))
+        : 100;
+
     const options = {
       types: args?.types as string[] | undefined,
       count: (args?.count as number) || 100,
       fields: args?.fields as string[] | undefined,
       messageContains: args?.messageContains as string | undefined,
       stackTraceContains: args?.stackTraceContains as string | undefined,
+      ignoreCase: args?.ignoreCase === true,
       timestampAfter: args?.timestampAfter as string | undefined,
       timestampBefore: args?.timestampBefore as string | undefined,
     };
 
-    const res = await context.unityConnection.sendRequest("getLogs", {});
+    const res = await context.unityConnection.sendRequest("getLogs", {
+      includeEditorLog,
+      editorLogMaxLines,
+    });
     const buffer = (res?.logs ?? []) as LogEntry[];
     const logs = this.filterLogs(buffer, options);
+
+    const payload = includeEditorLog
+      ? { logs, editorLog: res?.editorLog ?? null }
+      : logs;
+
     return {
       content: [
         {
           type: "text",
-          text: JSON.stringify(logs, null, 2),
+          text: pageText(JSON.stringify(payload, null, 2)),
         },
       ],
     };
@@ -134,6 +170,7 @@ export class GetLogsTool implements Tool {
       fields?: string[];
       messageContains?: string;
       stackTraceContains?: string;
+      ignoreCase?: boolean;
       timestampAfter?: string;
       timestampBefore?: string;
     },
@@ -144,19 +181,35 @@ export class GetLogsTool implements Tool {
       fields,
       messageContains,
       stackTraceContains,
+      ignoreCase = false,
       timestampAfter,
       timestampBefore,
     } = options;
+
+    const msgNeedle =
+      messageContains && ignoreCase
+        ? messageContains.toLowerCase()
+        : messageContains;
+    const stackNeedle =
+      stackTraceContains && ignoreCase
+        ? stackTraceContains.toLowerCase()
+        : stackTraceContains;
 
     // Keep entries matching every supplied filter (type, message/stack substring, timestamp range).
     let filteredLogs = logBuffer.filter((log) => {
       if (types && !types.includes(log.logType)) return false;
 
-      if (messageContains && !log.message.includes(messageContains))
-        return false;
+      if (msgNeedle) {
+        const hay = ignoreCase ? log.message.toLowerCase() : log.message;
+        if (!hay.includes(msgNeedle)) return false;
+      }
 
-      if (stackTraceContains && !log.stackTrace.includes(stackTraceContains))
-        return false;
+      if (stackNeedle) {
+        const hay = ignoreCase
+          ? (log.stackTrace ?? "").toLowerCase()
+          : (log.stackTrace ?? "");
+        if (!hay.includes(stackNeedle)) return false;
+      }
 
       if (timestampAfter && new Date(log.timestamp) < new Date(timestampAfter))
         return false;

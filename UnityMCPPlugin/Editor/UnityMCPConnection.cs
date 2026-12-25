@@ -6,7 +6,9 @@ using System.Net.Sockets;
 using System.Threading;
 using System.Threading.Tasks;
 using System.Collections.Generic;
+using System.IO;
 using Newtonsoft.Json;
+using UnityMCP.VRChatUtils;
 
 namespace UnityMCP.Editor
 {
@@ -56,6 +58,8 @@ namespace UnityMCP.Editor
         private static readonly Queue<CallRecord> recentCalls = new Queue<CallRecord>();
         private const int maxRecentCalls = 50;
         private static bool isLoggingEnabled = true;
+        private static volatile bool isReadOnlyMode = false;
+        private static readonly string readOnlyPrefsKey = BuildReadOnlyPrefsKey();
         private static readonly EditorStateReporter editorStateReporter = new EditorStateReporter();
 
         // Diagnostics surfaced in the debug window.
@@ -100,6 +104,38 @@ namespace UnityMCP.Editor
                     arr[i--] = new RecentCall { Type = c.Type, Comment = c.Comment, Utc = c.Utc };
                 }
                 return arr;
+            }
+        }
+
+        public static bool IsReadOnlyMode
+        {
+            get => isReadOnlyMode;
+            set
+            {
+                isReadOnlyMode = value;
+                EditorPrefs.SetBool(readOnlyPrefsKey, value);
+            }
+        }
+
+        private static string BuildReadOnlyPrefsKey()
+        {
+            try
+            {
+                string dataPath = Application.dataPath ?? "default";
+                string projectName = Path.GetFileName(Path.GetDirectoryName(dataPath));
+                if (string.IsNullOrEmpty(projectName)) projectName = "project";
+                string safeName = projectName.Replace('.', '_').Replace(' ', '_');
+                uint hash = 2166136261u;
+                foreach (char c in dataPath)
+                {
+                    hash ^= c;
+                    hash *= 16777619u;
+                }
+                return $"UnityMCP.{safeName}.{hash:X8}.ReadOnlyMode";
+            }
+            catch
+            {
+                return "UnityMCP.default.ReadOnlyMode";
             }
         }
 
@@ -148,10 +184,12 @@ namespace UnityMCP.Editor
         {
             Application.logMessageReceived += HandleLogMessage;
             isLoggingEnabled = true;
+            try { isReadOnlyMode = EditorPrefs.GetBool(readOnlyPrefsKey, false); } catch { isReadOnlyMode = false; }
 
             Debug.Log("[UnityMCP] Plugin initialized");
             EditorApplication.delayCall += () =>
             {
+                try { isReadOnlyMode = EditorPrefs.GetBool(readOnlyPrefsKey, false); } catch { }
                 Debug.Log("[UnityMCP] Starting MCP server");
                 StartServer();
             };
@@ -370,14 +408,15 @@ namespace UnityMCP.Editor
                 // debug window. (get_command_page never reaches Unity, so it can't appear here.)
                 if (type == "executeEditorCommand" || type == "getEditorState" ||
                     type == "takeScreenshot" || type == "getGameObjectDetails" ||
-                    type == "getLogs" || type == "clearLogs")
+                    type == "inspectAvatar" || type == "getLogs" || type == "clearLogs")
                 {
                     RecordCall(type, comment);
                 }
 
                 // Count only the "real work" calls in the debug-window telemetry, not log fetches.
                 if (type == "executeEditorCommand" || type == "getEditorState" ||
-                    type == "takeScreenshot" || type == "getGameObjectDetails")
+                    type == "takeScreenshot" || type == "getGameObjectDetails" ||
+                    type == "inspectAvatar")
                 {
                     lastRequestType = type;
                     lastRequestUtc = DateTime.UtcNow;
@@ -388,6 +427,15 @@ namespace UnityMCP.Editor
                 switch (type)
                 {
                     case "executeEditorCommand":
+                        if (isReadOnlyMode)
+                        {
+                            return (403, "Forbidden", JsonConvert.SerializeObject(new
+                            {
+                                error = "UnityMCP is currently in Read-Only mode. Disable 'Read-Only Mode' in UnityMCP > Debug Window to allow execute_editor_command.",
+                                code = "permission_denied",
+                                readOnly = true
+                            }));
+                        }
                         try
                         {
                             payload = await EditorCommandExecutor.ExecuteAndGetResult(dataJson).ConfigureAwait(false);
@@ -416,8 +464,11 @@ namespace UnityMCP.Editor
                     case "getGameObjectDetails":
                         payload = await new InspectorDataReporter().GetObjectDetailsData(dataJson).ConfigureAwait(false);
                         break;
+                    case "inspectAvatar":
+                        payload = await VrcAvatarHelper.InspectAvatarFromJson(dataJson).ConfigureAwait(false);
+                        break;
                     case "getLogs":
-                        payload = GetLogPayload();
+                        payload = GetLogPayload(dataJson);
                         break;
                     case "clearLogs":
                         payload = ClearLogPayload();
@@ -440,12 +491,26 @@ namespace UnityMCP.Editor
             }
         }
 
-        // Snapshot of the buffered console logs, for get_logs (the client filters/slices).
-        private static object GetLogPayload()
+        private class GetLogsRequest
         {
+            public bool includeEditorLog { get; set; }
+            public int editorLogMaxLines { get; set; } = 100;
+        }
+
+        // Snapshot of the buffered console logs, for get_logs (optionally with Editor.log tail).
+        private static object GetLogPayload(string dataJson)
+        {
+            GetLogsRequest req = null;
+            try
+            {
+                req = JsonConvert.DeserializeObject<GetLogsRequest>(dataJson);
+            }
+            catch { }
+
+            List<object> list;
             lock (logBuffer)
             {
-                var list = new List<object>(logBuffer.Count);
+                list = new List<object>(logBuffer.Count);
                 foreach (var e in logBuffer)
                 {
                     list.Add(new
@@ -456,8 +521,17 @@ namespace UnityMCP.Editor
                         timestamp = e.Timestamp.ToString("o")
                     });
                 }
-                return new { logs = list };
             }
+
+            if (req != null && req.includeEditorLog)
+            {
+                int maxLines = Mathf.Clamp(req.editorLogMaxLines <= 0 ? 100 : req.editorLogMaxLines, 1, 500);
+                string logPath = VrcSerializedHelper.ResolveEditorLogPath();
+                var editorLog = VrcSerializedHelper.ReadFileTail(logPath, maxLines);
+                return new { logs = list, editorLog };
+            }
+
+            return new { logs = list };
         }
 
         // Empties the log buffer and reports how many entries were dropped, for clear_logs.

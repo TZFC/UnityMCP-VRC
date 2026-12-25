@@ -6,6 +6,7 @@ using System.Threading.Tasks;
 using System.Collections.Generic;
 using System.Linq;
 using System.Reflection;
+using UnityMCP.VRChatUtils;
 using Newtonsoft.Json;
 
 namespace UnityMCP.Editor
@@ -16,6 +17,8 @@ namespace UnityMCP.Editor
         {
             public string objectName { get; set; }
             public bool includeInactive { get; set; }
+            public bool includeSerialized { get; set; }
+            public int serializedDepth { get; set; } = 4;
         }
 
         // Properties that are unsafe to read (they instantiate copies) or just noise.
@@ -46,7 +49,11 @@ namespace UnityMCP.Editor
                 var requestData = JsonConvert.DeserializeObject<ObjectDetailsData>(dataJson) ?? new ObjectDetailsData();
 
                 return await EditorUtilities
-                    .RunOnMainThread(() => GetObjectDetails(requestData.objectName, requestData.includeInactive))
+                    .RunOnMainThread(() => GetObjectDetails(
+                        requestData.objectName,
+                        requestData.includeInactive,
+                        requestData.includeSerialized,
+                        requestData.serializedDepth))
                     .ConfigureAwait(false);
             }
             catch (Exception e)
@@ -56,75 +63,106 @@ namespace UnityMCP.Editor
             }
         }
 
-        private object GetObjectDetails(string nameOrPath, bool includeInactive)
+        private object GetObjectDetails(string nameOrPath, bool includeInactive, bool includeSerialized, int serializedDepth)
         {
-            var obj = FindGameObject(nameOrPath, includeInactive);
-            if (obj == null)
+            using (VrcSerializedHelper.TargetContext context = TryResolve(nameOrPath, includeInactive, out string resolveError))
             {
-                string hint = includeInactive
-                    ? ""
-                    : " (searched active objects only; pass includeInactive=true to include disabled objects)";
-                return new { error = $"GameObject '{nameOrPath}' not found.{hint}" };
-            }
-
-            var componentsData = new List<object>();
-            foreach (var comp in obj.GetComponents<Component>())
-            {
-                if (comp == null) continue;
-
-                var compType = comp.GetType();
-                var fieldsData = new Dictionary<string, object>();
-
-                // Public fields are stored values - always safe to read.
-                foreach (var field in compType.GetFields(BindingFlags.Public | BindingFlags.Instance))
+                if (context == null)
                 {
-                    try { fieldsData[field.Name] = SummarizeValue(field.GetValue(comp)); }
-                    catch { }
+                    return new { error = resolveError };
                 }
 
-                // Public readable, non-indexed properties (minus the unsafe/noisy skip list).
-                foreach (var prop in compType.GetProperties(BindingFlags.Public | BindingFlags.Instance))
+                var obj = context.Root;
+                int clampedDepth = Mathf.Clamp(serializedDepth <= 0 ? 4 : serializedDepth, 1, 8);
+
+                var componentsData = new List<object>();
+                foreach (var comp in obj.GetComponents<Component>())
                 {
-                    if (!prop.CanRead || prop.GetIndexParameters().Length > 0) continue;
-                    if (SkipProperties.Contains(prop.Name)) continue;
-                    // Reading [Obsolete] getters (e.g. AudioSource.rolloffFactor/minVolume/maxVolume)
-                    // spams the console with deprecation warnings - and the values are redundant anyway.
-                    if (prop.IsDefined(typeof(ObsoleteAttribute), inherit: true)) continue;
-                    try { fieldsData[prop.Name] = SummarizeValue(prop.GetValue(comp)); }
-                    catch { }
+                    if (comp == null) continue;
+
+                    var compType = comp.GetType();
+                    var fieldsData = new Dictionary<string, object>();
+
+                    // Public fields are stored values - always safe to read.
+                    foreach (var field in compType.GetFields(BindingFlags.Public | BindingFlags.Instance))
+                    {
+                        try { fieldsData[field.Name] = SummarizeValue(field.GetValue(comp)); }
+                        catch { }
+                    }
+
+                    // Public readable, non-indexed properties (minus the unsafe/noisy skip list).
+                    foreach (var prop in compType.GetProperties(BindingFlags.Public | BindingFlags.Instance))
+                    {
+                        if (!prop.CanRead || prop.GetIndexParameters().Length > 0) continue;
+                        if (SkipProperties.Contains(prop.Name)) continue;
+                        // Reading [Obsolete] getters (e.g. AudioSource.rolloffFactor/minVolume/maxVolume)
+                        // spams the console with deprecation warnings - and the values are redundant anyway.
+                        if (prop.IsDefined(typeof(ObsoleteAttribute), inherit: true)) continue;
+                        try { fieldsData[prop.Name] = SummarizeValue(prop.GetValue(comp)); }
+                        catch { }
+                    }
+
+                    // High-value extras that reflection skips (bounds, mesh/material info) - no instantiation.
+                    AddSpecialComponentData(comp, fieldsData);
+
+                    if (includeSerialized)
+                    {
+                        Dictionary<string, object> serialized = null;
+                        try
+                        {
+                            serialized = VrcSerializedHelper.SerializedObjectToDictionary(new SerializedObject(comp), clampedDepth);
+                        }
+                        catch { }
+                        componentsData.Add(new { type = compType.Name, fullType = compType.FullName, data = fieldsData, serialized });
+                    }
+                    else
+                    {
+                        componentsData.Add(new { type = compType.Name, data = fieldsData });
+                    }
                 }
 
-                // High-value extras that reflection skips (bounds, mesh/material info) - no instantiation.
-                AddSpecialComponentData(comp, fieldsData);
-
-                componentsData.Add(new { type = compType.Name, data = fieldsData });
-            }
-
-            var children = new List<string>();
-            foreach (Transform child in obj.transform)
-            {
-                children.Add(child.name);
-            }
-
-            return new
-            {
-                name = obj.name,
-                path = GetHierarchyPath(obj),
-                active = obj.activeSelf,
-                activeInHierarchy = obj.activeInHierarchy,
-                tag = obj.tag,
-                layer = LayerMask.LayerToName(obj.layer),
-                transform = new
+                var children = new List<string>();
+                foreach (Transform child in obj.transform)
                 {
-                    position = FormatVector(obj.transform.position),
-                    rotation = FormatVector(obj.transform.rotation.eulerAngles),
-                    localScale = FormatVector(obj.transform.localScale),
-                    lossyScale = FormatVector(obj.transform.lossyScale)
-                },
-                childCount = obj.transform.childCount,
-                children = children,
-                components = componentsData
-            };
+                    children.Add(child.name);
+                }
+
+                return new
+                {
+                    name = obj.name,
+                    path = context.IsPrefabAsset ? context.PrefabPath : GetHierarchyPath(obj),
+                    isPrefabAsset = context.IsPrefabAsset,
+                    instanceId = obj.GetInstanceID(),
+                    active = obj.activeSelf,
+                    activeInHierarchy = obj.activeInHierarchy,
+                    tag = obj.tag,
+                    layer = LayerMask.LayerToName(obj.layer),
+                    transform = new
+                    {
+                        position = FormatVector(obj.transform.position),
+                        rotation = FormatVector(obj.transform.rotation.eulerAngles),
+                        localScale = FormatVector(obj.transform.localScale),
+                        lossyScale = FormatVector(obj.transform.lossyScale)
+                    },
+                    childCount = obj.transform.childCount,
+                    children = children,
+                    components = componentsData
+                };
+            }
+        }
+
+        private static VrcSerializedHelper.TargetContext TryResolve(string nameOrPath, bool includeInactive, out string error)
+        {
+            error = null;
+            try
+            {
+                return VrcSerializedHelper.ResolveTarget(nameOrPath, includeInactive);
+            }
+            catch (Exception ex)
+            {
+                error = ex.Message;
+                return null;
+            }
         }
 
         // Resolves a GameObject by plain name or hierarchy path ("Parent/Child/Leaf"),

@@ -44,7 +44,8 @@ project's connection model.
   is back.
 - **Live Debug Window.** Shows whether the server is listening, the last request, and the
   main-thread queue — so a broken link is obvious.
-- **VRChat helpers + MCP resources** to raise Claude's UdonSharp success rate.
+- **VRChat helpers + MCP resources** for both **Worlds/UdonSharp** and **Avatars 3.0 / Modular Avatar 1.x / VRCFury** (zero compile-time dependency on third-party VRChat packages).
+- **Read-Only safety toggle** in the Debug Window (persisted per project) that blocks `execute_editor_command` with HTTP `403` during avatar audits.
 
 ## Tools
 
@@ -54,8 +55,9 @@ project's connection model.
 | `select_unity_instance`  | Chooses which Editor subsequent calls target by default (per session); calls can also override with `instance=`. |
 | `execute_editor_command` | Compiles and runs LLM-authored C# in the Editor; returns result + logs. Optional `timeoutMs` (default 60s, max 300s) for heavy ops like large imports. |
 | `get_editor_state`       | Returns Unity/scene/project state on demand (bounded).              |
-| `get_object_details`     | Inspects one GameObject: transform, components, and size info (Renderer bounds, mesh vertex counts, shared mesh/material names). |
-| `get_logs`               | Returns recent Unity console logs.                                  |
+| `get_object_details`     | Inspects one GameObject (scene, `#instanceId`, or `.prefab`): transform, components, bounds, and optional `includeSerialized` dump incl. `[SerializeReference]` / `ManagedReference` fields. |
+| `inspect_avatar`         | Read-only VRChat Avatar 3.0 audit: Playable Layers & Write Defaults, Expressions Menu, Expression Parameters + 256-bit budget, Performance Stats (PC/Android), Texture/VRAM audit, MA 1.x & decoded VRCFury features. |
+| `get_logs`               | Returns recent Unity console logs (optional `ignoreCase` and `includeEditorLog` tail fallback for pre-reload errors). |
 | `clear_logs`             | Clears the Editor's buffered console logs (e.g. stale errors from a failed snippet) so later `get_logs` reads aren't ambiguous. |
 | `take_screenshot`        | Renders the Scene view or game camera to a JPEG/PNG image, so Claude can see the result of edits. |
 | `get_command_page`       | Fetches later pages of any oversized tool result that was paged — `execute_editor_command`, `get_object_details`, `get_editor_state` (used automatically). |
