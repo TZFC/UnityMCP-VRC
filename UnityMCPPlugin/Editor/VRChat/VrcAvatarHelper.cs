@@ -344,8 +344,8 @@ namespace UnityMCP.VRChatUtils
 
         private static Dictionary<string, object> BuildCombinedSyncedBudget(GameObject avatarRoot, UnityEngine.Object paramsAsset)
         {
-            var combined = new Dictionary<string, int>(StringComparer.Ordinal);
             int baseBits = 0;
+            var manualCombined = new Dictionary<string, int>(StringComparer.Ordinal);
 
             if (paramsAsset != null)
             {
@@ -364,33 +364,106 @@ namespace UnityMCP.VRChatUtils
                         baseBits += bits;
                         if (bits > 0 && !string.IsNullOrEmpty(pName))
                         {
-                            combined[pName] = combined.TryGetValue(pName, out int existing) ? Math.Max(existing, bits) : bits;
+                            manualCombined[pName] = manualCombined.TryGetValue(pName, out int existing) ? Math.Max(existing, bits) : bits;
                         }
                     }
                 }
             }
 
             Dictionary<string, int> maBitsByKey = ModularAvatarHelper.CollectSyncedParameterBits(avatarRoot);
-            int maBitsDeduped = 0;
+            int maParametersDirectBits = 0;
             foreach (KeyValuePair<string, int> kv in maBitsByKey)
             {
-                maBitsDeduped += kv.Value;
-                combined[kv.Key] = combined.TryGetValue(kv.Key, out int existing) ? Math.Max(existing, kv.Value) : kv.Value;
+                maParametersDirectBits += kv.Value;
+                manualCombined[kv.Key] = manualCombined.TryGetValue(kv.Key, out int existing) ? Math.Max(existing, kv.Value) : kv.Value;
             }
 
+            // Ground truth: query NDMF ParameterInfo.ForUI.GetParametersForObject(avatarRoot, null) via reflection
+            // so ModularAvatarMenuItem auto-params, custom bit widths, and 3rd-party NDMF providers (e.g. PPPen)
+            // match Modular Avatar's "MA Information" window exactly.
+            Dictionary<string, object> ndmfResult = TryQueryNdmfSyncedBudget(avatarRoot, baseBits, maParametersDirectBits);
+            if (ndmfResult != null) return ndmfResult;
+
             int totalUniqueBits = 0;
-            foreach (int b in combined.Values) totalUniqueBits += b;
+            foreach (int b in manualCombined.Values) totalUniqueBits += b;
 
             return new Dictionary<string, object>
             {
+                { "source", "estimate" },
                 { "baseSyncedBits", baseBits },
-                { "maSyncedBitsDeduped", maBitsDeduped },
+                { "maSyncedBitsDeduped", maParametersDirectBits },
                 { "combinedUniqueSyncedBits", totalUniqueBits },
                 { "maxSyncedBits", MaxSyncedParameterBits },
                 { "remainingBits", MaxSyncedParameterBits - totalUniqueBits },
                 { "exceedsLimit", totalUniqueBits > MaxSyncedParameterBits },
-                { "note", "Edit-mode estimate deduplicating non-internal names across VRCExpressionParameters and ModularAvatarParameters (internalParameter entries count per component instance). Does not include ModularAvatarMenuItem auto-params, VRCFury generated params, or custom bit widths." }
+                { "note", "Fallback estimate (NDMF ParameterInfo not installed). Deduplicates non-internal names across VRCExpressionParameters and ModularAvatarParameters; does not include ModularAvatarMenuItem auto-params, VRCFury generated params, or custom bit widths." }
             };
+        }
+
+        private static Dictionary<string, object> TryQueryNdmfSyncedBudget(GameObject avatarRoot, int baseBits, int maParametersDirectBits)
+        {
+            try
+            {
+                Type piType = VrcSerializedHelper.FindType("nadena.dev.ndmf.ParameterInfo");
+                if (piType == null) return null;
+
+                object forUI = piType.GetField("ForUI", BindingFlags.Public | BindingFlags.Static)?.GetValue(null);
+                if (forUI == null) return null;
+
+                MethodInfo getParams = piType.GetMethods(BindingFlags.Public | BindingFlags.Instance)
+                    .FirstOrDefault(m => m.Name == "GetParametersForObject" && m.GetParameters().Length == 2);
+                if (getParams == null) return null;
+
+                var paramList = getParams.Invoke(forUI, new object[] { avatarRoot, null }) as System.Collections.IEnumerable;
+                if (paramList == null) return null;
+
+                int totalBits = 0;
+                int totalParams = 0;
+                int syncedParams = 0;
+                var bitsByPlugin = new Dictionary<string, int>(StringComparer.Ordinal);
+                var bitsBySourceType = new Dictionary<string, int>(StringComparer.Ordinal);
+
+                foreach (object p in paramList)
+                {
+                    if (p == null) continue;
+                    totalParams++;
+                    Type pt = p.GetType();
+                    PropertyInfo buProp = pt.GetProperty("BitUsage");
+                    int bits = buProp != null ? Convert.ToInt32(buProp.GetValue(p)) : 0;
+                    if (bits <= 0) continue;
+
+                    syncedParams++;
+                    totalBits += bits;
+
+                    object plugin = pt.GetProperty("Plugin")?.GetValue(p);
+                    string pluginName = plugin?.GetType().GetProperty("DisplayName")?.GetValue(plugin)?.ToString() ?? "Unknown";
+                    bitsByPlugin[pluginName] = (bitsByPlugin.TryGetValue(pluginName, out int pb) ? pb : 0) + bits;
+
+                    object source = pt.GetProperty("Source")?.GetValue(p);
+                    string sourceType = source != null ? source.GetType().Name : "Unknown";
+                    bitsBySourceType[sourceType] = (bitsBySourceType.TryGetValue(sourceType, out int sb) ? sb : 0) + bits;
+                }
+
+                return new Dictionary<string, object>
+                {
+                    { "source", "NDMF" },
+                    { "baseSyncedBits", baseBits },
+                    { "maSyncedBitsDeduped", maParametersDirectBits },
+                    { "combinedUniqueSyncedBits", totalBits },
+                    { "totalProvidedParams", totalParams },
+                    { "syncedProvidedParams", syncedParams },
+                    { "maxSyncedBits", MaxSyncedParameterBits },
+                    { "remainingBits", MaxSyncedParameterBits - totalBits },
+                    { "exceedsLimit", totalBits > MaxSyncedParameterBits },
+                    { "bitsByPlugin", bitsByPlugin },
+                    { "bitsBySourceType", bitsBySourceType },
+                    { "note", "Exact ground truth from nadena.dev.ndmf.ParameterInfo.ForUI (matches MA Information window, incl. ModularAvatarMenuItem auto-params and 3rd-party NDMF providers)." }
+                };
+            }
+            catch
+            {
+                return null;
+            }
         }
 
         // ==================================================================
@@ -400,11 +473,15 @@ namespace UnityMCP.VRChatUtils
         public static Dictionary<string, object> DumpPlayableLayers(GameObject avatarRoot, SerializedObject descSo)
         {
             var result = new Dictionary<string, object>();
-            var baseLayers = DumpLayerArray(descSo, "baseAnimationLayers");
-            var specialLayers = DumpLayerArray(descSo, "specialAnimationLayers");
+            SerializedProperty customizeProp = VrcSerializedHelper.TryFindTopLevelProperty(descSo, "customizeAnimationLayers");
+            bool customizeAnimationLayers = customizeProp == null || customizeProp.boolValue;
+            result["customizeAnimationLayers"] = customizeAnimationLayers;
+
+            var baseLayers = DumpLayerArray(descSo, "baseAnimationLayers", !customizeAnimationLayers);
+            var specialLayers = DumpLayerArray(descSo, "specialAnimationLayers", !customizeAnimationLayers);
             result["baseAnimationLayers"] = baseLayers;
             result["specialAnimationLayers"] = specialLayers;
-            result["writeDefaultsSummary"] = BuildWriteDefaultsSummary(baseLayers, specialLayers);
+            result["writeDefaultsSummary"] = BuildWriteDefaultsSummary(baseLayers, specialLayers, customizeAnimationLayers);
 
             Animator animator = avatarRoot.GetComponentInChildren<Animator>(true);
             if (animator != null)
@@ -423,12 +500,14 @@ namespace UnityMCP.VRChatUtils
 
         private static Dictionary<string, object> BuildWriteDefaultsSummary(
             List<Dictionary<string, object>> baseLayers,
-            List<Dictionary<string, object>> specialLayers)
+            List<Dictionary<string, object>> specialLayers,
+            bool customizeAnimationLayers)
         {
             var wdOn = new List<string>();
             var wdOff = new List<string>();
             var mixed = new List<string>();
-            var defaultOff = new List<string>();
+            var runtimeDefaultLayers = new List<string>();
+            var utilityDefaultLayers = new List<string>();
 
             var all = new List<Dictionary<string, object>>(baseLayers.Count + specialLayers.Count);
             all.AddRange(baseLayers);
@@ -438,19 +517,30 @@ namespace UnityMCP.VRChatUtils
             {
                 string type = layer.TryGetValue("type", out object t) ? (t as string ?? "?") : "?";
                 string consistency = layer.TryGetValue("wdConsistency", out object c) ? (c as string ?? "") : "";
+                bool isUtility = string.Equals(type, "TPose", StringComparison.OrdinalIgnoreCase) ||
+                                 string.Equals(type, "IKPose", StringComparison.OrdinalIgnoreCase);
+
                 switch (consistency)
                 {
                     case "AllOn": wdOn.Add(type); break;
                     case "AllOff": wdOff.Add(type); break;
                     case "Mixed": mixed.Add(type); break;
-                    case "SdkDefaultOff": defaultOff.Add(type); break;
+                    case "SdkDefaultMixed":
+                        if (isUtility) utilityDefaultLayers.Add(type);
+                        else runtimeDefaultLayers.Add(type);
+                        break;
                 }
             }
 
             bool hasMixedWithin = mixed.Count > 0;
-            bool hasCrossLayerMismatch = hasMixedWithin || (wdOn.Count > 0 && (wdOff.Count > 0 || defaultOff.Count > 0));
+            bool hasCrossLayerMismatch = hasMixedWithin ||
+                                         (wdOn.Count > 0 && (wdOff.Count > 0 || runtimeDefaultLayers.Count > 0));
             var warnings = new List<string>();
 
+            if (!customizeAnimationLayers)
+            {
+                warnings.Add("VRCAvatarDescriptor.customizeAnimationLayers is false; VRChat ignores serialized custom controllers and uses SDK default layers (which contain mixed WD-On and WD-Off states).");
+            }
             if (hasMixedWithin)
             {
                 warnings.Add($"Mixed Write Defaults inside controller(s): {string.Join(", ", mixed)}.");
@@ -459,24 +549,31 @@ namespace UnityMCP.VRChatUtils
             {
                 warnings.Add($"Cross-layer Write Defaults mismatch: WD-On ({string.Join(", ", wdOn)}) vs WD-Off ({string.Join(", ", wdOff)}).");
             }
-            if (wdOn.Count > 0 && defaultOff.Count > 0)
+            if (wdOn.Count > 0 && runtimeDefaultLayers.Count > 0)
             {
-                warnings.Add($"Cross-layer Write Defaults risk: WD-On custom layer(s) ({string.Join(", ", wdOn)}) paired with SDK default layer(s) assuming WD-Off ({string.Join(", ", defaultOff)}).");
+                warnings.Add($"Cross-layer Write Defaults note: WD-On custom layer(s) ({string.Join(", ", wdOn)}) coexist with VRChat SDK default runtime layer(s) ({string.Join(", ", runtimeDefaultLayers)}) whose built-in controllers mix WD-On and WD-Off states.");
             }
+
+            var defaultLayersWithMixedSdkWd = new List<string>(runtimeDefaultLayers.Count + utilityDefaultLayers.Count);
+            defaultLayersWithMixedSdkWd.AddRange(runtimeDefaultLayers);
+            defaultLayersWithMixedSdkWd.AddRange(utilityDefaultLayers);
 
             return new Dictionary<string, object>
             {
+                { "customizeAnimationLayers", customizeAnimationLayers },
                 { "layersWithWdOn", wdOn },
                 { "layersWithWdOff", wdOff },
                 { "layersMixed", mixed },
-                { "defaultLayersAssumingWdOff", defaultOff },
+                { "runtimeDefaultLayers", runtimeDefaultLayers },
+                { "utilityDefaultLayers", utilityDefaultLayers },
+                { "defaultLayersWithMixedSdkWd", defaultLayersWithMixedSdkWd },
                 { "hasMixedWithinController", hasMixedWithin },
                 { "hasCrossLayerMismatch", hasCrossLayerMismatch },
                 { "warnings", warnings }
             };
         }
 
-        private static List<Dictionary<string, object>> DumpLayerArray(SerializedObject descSo, string propName)
+        private static List<Dictionary<string, object>> DumpLayerArray(SerializedObject descSo, string propName, bool forceSdkDefault)
         {
             var list = new List<Dictionary<string, object>>();
             SerializedProperty arr = VrcSerializedHelper.TryFindTopLevelProperty(descSo, propName);
@@ -491,11 +588,22 @@ namespace UnityMCP.VRChatUtils
                 SerializedProperty isDefaultProp = VrcSerializedHelper.TryFindRelativeProperty(elem, "isDefault");
                 SerializedProperty ctrlProp = VrcSerializedHelper.TryFindRelativeProperty(elem, "animatorController");
 
+                bool isDefault = isDefaultProp != null && isDefaultProp.boolValue;
                 entry["type"] = VrcSerializedHelper.GetEnumName(typeProp);
-                entry["isDefault"] = isDefaultProp != null && isDefaultProp.boolValue;
+                entry["isDefault"] = isDefault;
 
-                if (ctrlProp != null && ctrlProp.objectReferenceValue is RuntimeAnimatorController rac)
+                if (forceSdkDefault)
                 {
+                    entry["effectiveActive"] = false;
+                    entry["controllerName"] = ctrlProp != null && ctrlProp.objectReferenceValue != null
+                        ? ctrlProp.objectReferenceValue.name
+                        : null;
+                    entry["wdConsistency"] = "SdkDefaultMixed";
+                    entry["effectiveWriteDefaults"] = "Mixed (SDK Default; customizeAnimationLayers=false)";
+                }
+                else if (!isDefault && ctrlProp != null && ctrlProp.objectReferenceValue is RuntimeAnimatorController rac)
+                {
+                    entry["effectiveActive"] = true;
                     entry["controllerName"] = rac.name;
                     entry["controllerPath"] = AssetDatabase.GetAssetPath(rac);
 
@@ -517,12 +625,10 @@ namespace UnityMCP.VRChatUtils
                 }
                 else
                 {
+                    entry["effectiveActive"] = true;
                     entry["controllerName"] = null;
-                    if (isDefaultProp != null && isDefaultProp.boolValue)
-                    {
-                        entry["wdConsistency"] = "SdkDefaultOff";
-                        entry["effectiveWriteDefaults"] = "Off (SDK Default)";
-                    }
+                    entry["wdConsistency"] = "SdkDefaultMixed";
+                    entry["effectiveWriteDefaults"] = "Mixed (VRChat SDK default controllers contain both WD-On and WD-Off states)";
                 }
 
                 list.Add(entry);
@@ -935,9 +1041,10 @@ namespace UnityMCP.VRChatUtils
                 }
             }
 
-            var activeUsageCount = new Dictionary<Texture2D, int>();
-            var dormantUsageCount = new Dictionary<Texture2D, int>();
-            var allTextures = new HashSet<Texture2D>();
+            var activeUsageCount = new Dictionary<Texture, int>();
+            var dormantUsageCount = new Dictionary<Texture, int>();
+            var allTextures = new HashSet<Texture>();
+            var textureTypes = new Dictionary<string, int>(StringComparer.Ordinal);
 
             foreach (Material m in uniqueMaterials)
             {
@@ -953,18 +1060,22 @@ namespace UnityMCP.VRChatUtils
                         if (ShaderUtil.GetPropertyType(shader, i) != ShaderUtil.ShaderPropertyType.TexEnv) continue;
                         string propName = ShaderUtil.GetPropertyName(shader, i);
                         Texture tex = m.GetTexture(propName);
-                        if (tex is Texture2D tex2d)
+                        if (tex != null)
                         {
-                            allTextures.Add(tex2d);
+                            if (allTextures.Add(tex))
+                            {
+                                string tn = tex.GetType().Name;
+                                textureTypes[tn] = (textureTypes.TryGetValue(tn, out int tc) ? tc : 0) + 1;
+                            }
                             if (isLilToon && IsDormantLilToonSlot(m, propName))
                             {
-                                dormantUsageCount.TryGetValue(tex2d, out int dc);
-                                dormantUsageCount[tex2d] = dc + 1;
+                                dormantUsageCount.TryGetValue(tex, out int dc);
+                                dormantUsageCount[tex] = dc + 1;
                             }
                             else
                             {
-                                activeUsageCount.TryGetValue(tex2d, out int ac);
-                                activeUsageCount[tex2d] = ac + 1;
+                                activeUsageCount.TryGetValue(tex, out int ac);
+                                activeUsageCount[tex] = ac + 1;
                             }
                         }
                     }
@@ -977,7 +1088,7 @@ namespace UnityMCP.VRChatUtils
             int compressedCount = 0, uncompressedCount = 0, maxW = 0, maxH = 0;
             var list = new List<Dictionary<string, object>>();
 
-            foreach (Texture2D tex in allTextures)
+            foreach (Texture tex in allTextures)
             {
                 activeUsageCount.TryGetValue(tex, out int activeUses);
                 dormantUsageCount.TryGetValue(tex, out int dormantUses);
@@ -1005,7 +1116,7 @@ namespace UnityMCP.VRChatUtils
                     maxW = Math.Max(maxW, tex.width);
                     maxH = Math.Max(maxH, tex.height);
                 }
-                if ((bool)info["compressed"]) compressedCount++;
+                if (info.TryGetValue("compressed", out object cObj) && cObj is bool cb && cb) compressedCount++;
                 else uncompressedCount++;
             }
 
@@ -1018,20 +1129,22 @@ namespace UnityMCP.VRChatUtils
             return new Dictionary<string, object>
             {
                 { "textureCount", list.Count },
+                { "textureTypes", textureTypes },
                 { "activeTextureCount", activeTexCount },
                 { "dormantOnlyTextureCount", dormantOnlyCount },
                 { "skippedEditorOnlyRenderers", skippedEditorOnlyRenderers },
                 { "compressedTextureCount", compressedCount },
                 { "uncompressedTextureCount", uncompressedCount },
-                { "totalEstimatedMemoryBytes", activeMem },
-                { "totalEstimatedMemoryMB", Math.Round(activeMem / (1024.0 * 1024.0), 2) },
-                { "activeEstimatedMemoryBytes", activeMem },
-                { "activeEstimatedMemoryMB", Math.Round(activeMem / (1024.0 * 1024.0), 2) },
+                { "totalEstimatedMemoryBytes", totalAssignedMem },
+                { "totalEstimatedMemoryMB", Math.Round(totalAssignedMem / (1024.0 * 1024.0), 2) },
                 { "totalAssignedMemoryBytes", totalAssignedMem },
                 { "totalAssignedMemoryMB", Math.Round(totalAssignedMem / (1024.0 * 1024.0), 2) },
+                { "activeNonDormantMemoryBytes", activeMem },
+                { "activeNonDormantMemoryMB", Math.Round(activeMem / (1024.0 * 1024.0), 2) },
                 { "totalAssetFileBytes", totalFile },
                 { "maxTextureWidth", maxW },
                 { "maxTextureHeight", maxH },
+                { "dormantNote", "totalEstimatedMemoryMB includes all assigned Texture2D/Cubemap/RenderTexture slots (matching Unity bundle/SDK memory accounting). activeNonDormantMemoryMB excludes static disabled lilToon module slots, which may still be toggled on by AnimationClips at runtime." },
                 { "textures", list }
             };
         }
@@ -1139,7 +1252,7 @@ namespace UnityMCP.VRChatUtils
             }
         }
 
-        private static Dictionary<string, object> BuildTextureInfo(Texture2D tex)
+        private static Dictionary<string, object> BuildTextureInfo(Texture tex)
         {
             string path = AssetDatabase.GetAssetPath(tex);
             long memBytes = GetTextureMemorySize(tex);
@@ -1154,14 +1267,34 @@ namespace UnityMCP.VRChatUtils
                 catch { }
             }
 
+            string formatStr;
+            bool compressed;
+            if (tex is Texture2D tex2d)
+            {
+                formatStr = tex2d.format.ToString();
+                compressed = IsCompressedFormat(tex2d.format);
+            }
+            else if (tex is Cubemap cm)
+            {
+                formatStr = cm.format.ToString();
+                compressed = IsCompressedFormat(cm.format);
+            }
+            else
+            {
+                formatStr = tex.graphicsFormat.ToString();
+                compressed = IsCompressedFormatName(formatStr);
+            }
+
             var info = new Dictionary<string, object>
             {
                 { "name", tex.name },
+                { "textureClass", tex.GetType().Name },
+                { "dimension", tex.dimension.ToString() },
                 { "path", string.IsNullOrEmpty(path) ? null : path },
                 { "width", tex.width },
                 { "height", tex.height },
-                { "format", tex.format.ToString() },
-                { "compressed", IsCompressedFormat(tex.format) },
+                { "format", formatStr },
+                { "compressed", compressed },
                 { "mipmapCount", tex.mipmapCount },
                 { "estimatedMemoryBytes", memBytes },
                 { "assetFileBytes", fileBytes }
@@ -1191,9 +1324,11 @@ namespace UnityMCP.VRChatUtils
             return info;
         }
 
-        private static bool IsCompressedFormat(TextureFormat format)
+        private static bool IsCompressedFormat(TextureFormat format) => IsCompressedFormatName(format.ToString());
+
+        private static bool IsCompressedFormatName(string name)
         {
-            string name = format.ToString();
+            if (string.IsNullOrEmpty(name)) return false;
             return name.IndexOf("DXT", StringComparison.OrdinalIgnoreCase) >= 0
                 || name.IndexOf("BC", StringComparison.OrdinalIgnoreCase) >= 0
                 || name.IndexOf("PVRTC", StringComparison.OrdinalIgnoreCase) >= 0
@@ -1203,7 +1338,7 @@ namespace UnityMCP.VRChatUtils
                 || name.IndexOf("Crunched", StringComparison.OrdinalIgnoreCase) >= 0;
         }
 
-        private static long GetTextureMemorySize(Texture2D tex)
+        private static long GetTextureMemorySize(Texture tex)
         {
             try
             {
@@ -1221,7 +1356,8 @@ namespace UnityMCP.VRChatUtils
                 }
             }
             catch { }
-            return (long)tex.width * tex.height * 4;
+            long faces = tex is Cubemap ? 6 : 1;
+            return (long)tex.width * tex.height * 4 * faces;
         }
 
         // ==================================================================

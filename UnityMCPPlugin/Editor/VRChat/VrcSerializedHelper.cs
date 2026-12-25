@@ -760,7 +760,7 @@ namespace UnityMCP.VRChatUtils
                     break;
                 case SerializedPropertyType.Enum:
                     if (value is string enumName) SetEnumByName(p, enumName);
-                    else p.enumValueIndex = (int)ToLong(value);
+                    else SetEnumByInt(p, (int)ToLong(value));
                     break;
                 case SerializedPropertyType.Color:
                     p.colorValue = ParseColor(value);
@@ -916,6 +916,37 @@ namespace UnityMCP.VRChatUtils
                 }
             }
             throw new ArgumentException($"Invalid enum value '{enumName}'. Valid values: {string.Join(" | ", p.enumNames)}");
+        }
+
+        /// <summary>
+        /// Sets an enum SerializedProperty by integer, supporting both non-contiguous underlying
+        /// values (e.g. VRCExpressionsMenu.Control.ControlType: Button=101, Toggle=102) and 0-based
+        /// enum indices. Restores the previous value and throws on out-of-range integers instead of
+        /// silently logging Unity's "enum index is out of range" error.
+        /// </summary>
+        public static void SetEnumByInt(SerializedProperty p, int rawValue)
+        {
+            if (p == null || p.propertyType != SerializedPropertyType.Enum)
+                throw new InvalidOperationException("Property is not an enum.");
+
+            int prevInt = p.intValue;
+
+            // 1) Try as underlying enum integer value first (handles non-contiguous enums like 101/102/201).
+            p.intValue = rawValue;
+            if (p.enumValueIndex >= 0 && p.enumValueIndex < p.enumNames.Length)
+                return;
+
+            // 2) Fallback: treat as 0-based enumValueIndex for contiguous enums.
+            if (rawValue >= 0 && rawValue < p.enumNames.Length)
+            {
+                p.enumValueIndex = rawValue;
+                return;
+            }
+
+            // 3) Invalid value: restore prior value and throw clearly.
+            p.intValue = prevInt;
+            throw new ArgumentException(
+                $"Invalid enum value {rawValue} for '{p.propertyPath}'. Valid names: {string.Join(" | ", p.enumNames)}");
         }
 
         public static string GetEnumName(SerializedProperty p)

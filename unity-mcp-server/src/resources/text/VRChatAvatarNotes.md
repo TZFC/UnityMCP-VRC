@@ -3,11 +3,11 @@
 
 ## Inspection First
 Use the read-only `inspect_avatar` tool before editing an avatar. Note that it inspects **Edit-mode** state (prior to NDMF / Modular Avatar / VRCFury / AAO build passes). It reports:
-- `playableLayers`: `baseAnimationLayers` (Base, Additive, Gesture, Action, FX) and `specialAnimationLayers` (Sitting, TPose, IKPose) from `VRCAvatarDescriptor` — NOT just `Animator.runtimeAnimatorController`, which is usually empty on Avatars 3.0.
-- `writeDefaultsSummary`: checks both per-controller `wdConsistency` (`AllOn`, `AllOff`, `Mixed`, `Empty`, `SdkDefaultOff`) and cross-layer mismatches (e.g. custom WD-On FX paired with SDK default layers that default to WD-Off).
-- `expressionParameters` & `syncedParameterBudgetSummary`: `syncedBitsUsed` / `maxSyncedBits` (256), plus a cross-source deduplicated estimate combining base and Modular Avatar synced parameters.
+- `playableLayers`: `customizeAnimationLayers`, `baseAnimationLayers` (Base, Additive, Gesture, Action, FX), and `specialAnimationLayers` (Sitting, TPose, IKPose) from `VRCAvatarDescriptor` — NOT just `Animator.runtimeAnimatorController`, which is usually empty on Avatars 3.0.
+- `writeDefaultsSummary`: checks per-controller `wdConsistency` (`AllOn`, `AllOff`, `Mixed`, `Empty`, `SdkDefaultMixed`) and cross-layer mismatches. Built-in VRChat SDK default controllers contain **both** WD-On and WD-Off states (`SdkDefaultMixed`); `customizeAnimationLayers = false` causes Unity/VRChat to ignore custom controllers completely.
+- `expressionParameters` & `syncedParameterBudgetSummary`: `syncedBitsUsed` / `maxSyncedBits` (256), using **NDMF `ParameterInfo.ForUI`** ground truth when NDMF is installed (matching MA Information, including `ModularAvatarMenuItem` auto-params and third-party NDMF providers), with a manual deduplicated fallback when NDMF is absent.
 - `performance`: SDK `AvatarPerformance` stats when available, or separate PC vs Android/Quest rank estimates (excluding `EditorOnly` objects).
-- `textureInfo`: deduplicated GPU memory estimate (`TextureUtil.GetStorageMemorySizeLong`), separating active slots from dormant lilToon module slots, compression state, platform overrides, sorted largest-first.
+- `textureInfo`: deduplicated GPU memory estimate (`TextureUtil.GetStorageMemorySizeLong`) across all texture types (`Texture2D`, `Cubemap`, `RenderTexture`, `CustomRenderTexture`). `totalEstimatedMemoryMB` reports full assigned VRAM (matching bundle/SDK accounting), while `activeNonDormantMemoryMB` excludes static disabled lilToon module slots (which may still be toggled by `AnimationClip`s at runtime).
 - `plugins`: Modular Avatar 1.x component inventory and decoded VRCFury `[SerializeReference]` features (excluding `EditorOnly`).
 
 ## Synced Parameter Budget (256 bits)
