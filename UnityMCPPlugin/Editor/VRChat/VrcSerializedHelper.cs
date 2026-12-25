@@ -222,6 +222,25 @@ namespace UnityMCP.VRChatUtils
             return string.Join("/", parts);
         }
 
+        /// <summary>
+        /// Returns true if <paramref name="current"/> or any ancestor up to <paramref name="stopAt"/>
+        /// (inclusive) carries the "EditorOnly" tag and will be stripped on VRChat avatar build.
+        /// </summary>
+        public static bool IsEditorOnlyInHierarchy(Transform current, Transform stopAt = null)
+        {
+            while (current != null)
+            {
+                try
+                {
+                    if (current.CompareTag("EditorOnly")) return true;
+                }
+                catch { }
+                if (current == stopAt) break;
+                current = current.parent;
+            }
+            return false;
+        }
+
         // ==================================================================
         // Reflection & Component Lookup
         // ==================================================================

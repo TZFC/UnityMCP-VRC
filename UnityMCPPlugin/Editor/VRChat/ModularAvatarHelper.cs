@@ -39,7 +39,9 @@ namespace UnityMCP.VRChatUtils
             var mergeArmatures = new List<Dictionary<string, object>>();
             var otherComponents = new List<Dictionary<string, object>>();
 
-            int totalSyncedBits = 0;
+            var syncedBitsByKey = new Dictionary<string, int>(StringComparer.Ordinal);
+            int rawSyncedBitsBeforeDedup = 0;
+            int skippedEditorOnlyCount = 0;
             int maComponentCount = 0;
             int ndmfComponentCount = 0;
 
@@ -54,6 +56,12 @@ namespace UnityMCP.VRChatUtils
                     bool isNdmf = fullName.IndexOf("nadena.dev.ndmf", StringComparison.OrdinalIgnoreCase) >= 0;
 
                     if (!isMa && !isNdmf) continue;
+                    if (VrcSerializedHelper.IsEditorOnlyInHierarchy(comp.transform, avatarRoot.transform))
+                    {
+                        skippedEditorOnlyCount++;
+                        continue;
+                    }
+
                     if (isMa) maComponentCount++;
                     if (isNdmf) ndmfComponentCount++;
 
@@ -66,7 +74,8 @@ namespace UnityMCP.VRChatUtils
                     if (shortName == MaParametersType)
                     {
                         var dump = DumpParameters(comp, out int compBits);
-                        totalSyncedBits += compBits;
+                        rawSyncedBitsBeforeDedup += compBits;
+                        AccumulateSyncedParameterBits(comp, dump, syncedBitsByKey);
                         parametersList.Add(new Dictionary<string, object>
                         {
                             { "path", path },
@@ -109,13 +118,19 @@ namespace UnityMCP.VRChatUtils
                 }
             }
 
+            int dedupedSyncedBits = 0;
+            foreach (int bits in syncedBitsByKey.Values) dedupedSyncedBits += bits;
+
             return new Dictionary<string, object>
             {
                 { "present", maComponentCount > 0 },
                 { "componentCount", maComponentCount },
                 { "ndmfComponentCount", ndmfComponentCount },
+                { "skippedEditorOnlyCount", skippedEditorOnlyCount },
                 { "counts", counts },
-                { "estimatedSyncedBits", totalSyncedBits },
+                { "estimatedSyncedBits", dedupedSyncedBits },
+                { "rawSyncedBitsBeforeDedup", rawSyncedBitsBeforeDedup },
+                { "syncedBitsNote", "Edit-mode estimate including synced internalParameter entries (which still consume 1/8 bits per instance); deduplicates non-internal names across MA components, and excludes ModularAvatarMenuItem auto-params and custom bit widths." },
                 { "parametersComponents", parametersList },
                 { "mergeAnimators", mergeAnimators },
                 { "menuInstallers", menuInstallers },
@@ -125,6 +140,60 @@ namespace UnityMCP.VRChatUtils
                 { "mergeArmatures", mergeArmatures },
                 { "otherComponents", otherComponents }
             };
+        }
+
+        /// <summary>
+        /// Collects deduplicated synced MA parameter bit costs across non-EditorOnly components.
+        /// Internal parameters are keyed per component instance ID because MA isolates them by
+        /// renaming rather than skipping sync; non-internal parameters use remapTo ?? nameOrPrefix.
+        /// </summary>
+        internal static Dictionary<string, int> CollectSyncedParameterBits(GameObject avatarRoot)
+        {
+            var syncedBitsByKey = new Dictionary<string, int>(StringComparer.Ordinal);
+            if (avatarRoot == null) return syncedBitsByKey;
+
+            foreach (Component comp in avatarRoot.GetComponentsInChildren<Component>(true))
+            {
+                if (comp == null) continue;
+                if (comp.GetType().Name != MaParametersType) continue;
+                if (VrcSerializedHelper.IsEditorOnlyInHierarchy(comp.transform, avatarRoot.transform)) continue;
+
+                var dump = DumpParameters(comp, out _);
+                AccumulateSyncedParameterBits(comp, dump, syncedBitsByKey);
+            }
+            return syncedBitsByKey;
+        }
+
+        private static void AccumulateSyncedParameterBits(
+            Component comp,
+            List<Dictionary<string, object>> dump,
+            Dictionary<string, int> syncedBitsByKey)
+        {
+            int compId = comp.GetInstanceID();
+            foreach (var p in dump)
+            {
+                int bits = p.TryGetValue("bitCost", out object b) ? Convert.ToInt32(b) : 0;
+                if (bits <= 0) continue;
+
+                bool isInternal = p.TryGetValue("internalParameter", out object ip) && ip is bool ipb && ipb;
+                string name = p.TryGetValue("nameOrPrefix", out object n) ? n as string : "";
+                string remapTo = p.TryGetValue("remapTo", out object r) ? r as string : "";
+
+                string key = isInternal
+                    ? $"__internal_{compId}_{name}"
+                    : (!string.IsNullOrEmpty(remapTo) ? remapTo : (name ?? ""));
+
+                if (string.IsNullOrEmpty(key)) continue;
+
+                if (syncedBitsByKey.TryGetValue(key, out int existing))
+                {
+                    if (bits > existing) syncedBitsByKey[key] = bits;
+                }
+                else
+                {
+                    syncedBitsByKey[key] = bits;
+                }
+            }
         }
 
         // ==================================================================
@@ -175,7 +244,9 @@ namespace UnityMCP.VRChatUtils
                         if (parameter == null || !ContainsKeyIgnoreCase(parameter, "nameOrPrefix") && !ContainsKeyIgnoreCase(parameter, "name"))
                             throw new ArgumentException("Adding an MA parameter requires parameter[\"nameOrPrefix\"].");
                         parameters.InsertArrayElementAtIndex(parameters.arraySize);
-                        ApplyMaParameterFields(parameters.GetArrayElementAtIndex(parameters.arraySize - 1), parameter);
+                        SerializedProperty addedElem = parameters.GetArrayElementAtIndex(parameters.arraySize - 1);
+                        ResetMaParameterElement(addedElem);
+                        ApplyMaParameterFields(addedElem, parameter);
                         break;
                     case "update":
                         {
@@ -353,7 +424,10 @@ namespace UnityMCP.VRChatUtils
                 bool hasExplicitDefault = VrcSerializedHelper.TryFindRelativeProperty(elem, "hasExplicitDefaultValue")?.boolValue ?? false;
                 bool overrideAnimDefaults = VrcSerializedHelper.TryFindRelativeProperty(elem, "m_overrideAnimatorDefaults")?.boolValue ?? false;
 
-                bool countsTowardBudget = !localOnly && !internalParam && !isPrefix &&
+                // Per MA's MAParametersIntrospection.cs: WantSynced = !p.localOnly && !animatorOnly.
+                // internalParameter only sets IsHidden = true and mangles the name per component
+                // instance; it STILL consumes 1 or 8 synced bits when synced.
+                bool countsTowardBudget = !localOnly && !isPrefix &&
                                           !string.Equals(syncType, "NotSynced", StringComparison.OrdinalIgnoreCase);
                 int bits = countsTowardBudget ? VrcAvatarHelper.BitCostForType(syncType, true) : 0;
                 syncedBits += bits;
@@ -499,6 +573,44 @@ namespace UnityMCP.VRChatUtils
             Component existing = go.GetComponent(type);
             if (existing != null) return existing;
             return Undo.AddComponent(go, type);
+        }
+
+        // Unity's InsertArrayElementAtIndex clones the previous element in non-empty arrays.
+        // Reset every field explicitly before applying caller-supplied values.
+        private static void ResetMaParameterElement(SerializedProperty elem)
+        {
+            SerializedProperty nameProp = VrcSerializedHelper.TryFindRelativeProperty(elem, "nameOrPrefix")
+                                          ?? VrcSerializedHelper.TryFindRelativeProperty(elem, "name");
+            if (nameProp != null) nameProp.stringValue = "";
+
+            SerializedProperty remapProp = VrcSerializedHelper.TryFindRelativeProperty(elem, "remapTo");
+            if (remapProp != null) remapProp.stringValue = "";
+
+            SerializedProperty internalProp = VrcSerializedHelper.TryFindRelativeProperty(elem, "internalParameter")
+                                              ?? VrcSerializedHelper.TryFindRelativeProperty(elem, "internal");
+            if (internalProp != null) internalProp.boolValue = false;
+
+            SerializedProperty prefixProp = VrcSerializedHelper.TryFindRelativeProperty(elem, "isPrefix");
+            if (prefixProp != null) prefixProp.boolValue = false;
+
+            SerializedProperty syncProp = VrcSerializedHelper.TryFindRelativeProperty(elem, "syncType");
+            if (syncProp != null && syncProp.propertyType == SerializedPropertyType.Enum)
+                syncProp.enumValueIndex = 0; // ParameterSyncType.NotSynced
+
+            SerializedProperty localProp = VrcSerializedHelper.TryFindRelativeProperty(elem, "localOnly");
+            if (localProp != null) localProp.boolValue = false;
+
+            SerializedProperty defaultProp = VrcSerializedHelper.TryFindRelativeProperty(elem, "defaultValue");
+            if (defaultProp != null) defaultProp.floatValue = 0f;
+
+            SerializedProperty savedProp = VrcSerializedHelper.TryFindRelativeProperty(elem, "saved");
+            if (savedProp != null) savedProp.boolValue = true;
+
+            SerializedProperty explicitDefaultProp = VrcSerializedHelper.TryFindRelativeProperty(elem, "hasExplicitDefaultValue");
+            if (explicitDefaultProp != null) explicitDefaultProp.boolValue = false;
+
+            SerializedProperty overrideAnimProp = VrcSerializedHelper.TryFindRelativeProperty(elem, "m_overrideAnimatorDefaults");
+            if (overrideAnimProp != null) overrideAnimProp.boolValue = false;
         }
 
         private static void ApplyMaParameterFields(SerializedProperty elem, IDictionary<string, object> param)

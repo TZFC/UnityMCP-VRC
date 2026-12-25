@@ -21,6 +21,7 @@ namespace UnityMCP.VRChatUtils
             var features = new List<Dictionary<string, object>>();
             var otherVrcFuryComponents = new List<Dictionary<string, object>>();
             int totalComponents = 0;
+            int skippedEditorOnlyCount = 0;
 
             if (avatarRoot != null)
             {
@@ -31,6 +32,11 @@ namespace UnityMCP.VRChatUtils
                     if (fullName.IndexOf("VF.", StringComparison.Ordinal) != 0 &&
                         fullName.IndexOf("VRCFury", StringComparison.OrdinalIgnoreCase) < 0)
                     {
+                        continue;
+                    }
+                    if (VrcSerializedHelper.IsEditorOnlyInHierarchy(comp.transform, avatarRoot.transform))
+                    {
+                        skippedEditorOnlyCount++;
                         continue;
                     }
 
@@ -105,6 +111,7 @@ namespace UnityMCP.VRChatUtils
             {
                 { "present", totalComponents > 0 },
                 { "componentCount", totalComponents },
+                { "skippedEditorOnlyCount", skippedEditorOnlyCount },
                 { "featureCounts", featureCounts },
                 { "features", features },
                 { "otherComponents", otherVrcFuryComponents }

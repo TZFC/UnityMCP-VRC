@@ -13,7 +13,7 @@ Modular Avatar builds non-destructively at upload/play time via **NDMF** (`naden
   - `saved` (bool)
   - `isPrefix` (bool)
   - `localOnly` (bool — 0 synced bits)
-  - `internalParameter` (bool — renamed per prefab instance, 0 cross-prefab collision)
+  - `internalParameter` (bool — sets `IsHidden = true` and renames per component instance to avoid collisions; **still consumes 1 or 8 synced bits** unless `localOnly: true` or `syncType: NotSynced`)
   - `hasExplicitDefaultValue` (bool)
   - `m_overrideAnimatorDefaults` (bool)
 - **`ModularAvatarMergeAnimator`**:

@@ -2,20 +2,21 @@
 # VRChat Avatar 3.0 Notes
 
 ## Inspection First
-Use the read-only `inspect_avatar` tool before editing an avatar. It reports:
+Use the read-only `inspect_avatar` tool before editing an avatar. Note that it inspects **Edit-mode** state (prior to NDMF / Modular Avatar / VRCFury / AAO build passes). It reports:
 - `playableLayers`: `baseAnimationLayers` (Base, Additive, Gesture, Action, FX) and `specialAnimationLayers` (Sitting, TPose, IKPose) from `VRCAvatarDescriptor` — NOT just `Animator.runtimeAnimatorController`, which is usually empty on Avatars 3.0.
-- `wdConsistency`: per-controller Write Defaults check (`AllOn`, `AllOff`, `Mixed`, `Empty`). Mixed Write Defaults inside the same animator commonly breaks toggles and facial expressions.
-- `expressionParameters`: `syncedBitsUsed` / `maxSyncedBits` (256), `remainingBits`, and `exceedsLimit`.
-- `performance`: SDK `AvatarPerformance` stats when available, or separate PC vs Android/Quest rank estimates.
-- `textureInfo`: deduplicated GPU memory estimate (`TextureUtil.GetStorageMemorySizeLong`), compression state, platform overrides, sorted largest-first.
-- `plugins`: Modular Avatar 1.x component inventory and decoded VRCFury `[SerializeReference]` features.
+- `writeDefaultsSummary`: checks both per-controller `wdConsistency` (`AllOn`, `AllOff`, `Mixed`, `Empty`, `SdkDefaultOff`) and cross-layer mismatches (e.g. custom WD-On FX paired with SDK default layers that default to WD-Off).
+- `expressionParameters` & `syncedParameterBudgetSummary`: `syncedBitsUsed` / `maxSyncedBits` (256), plus a cross-source deduplicated estimate combining base and Modular Avatar synced parameters.
+- `performance`: SDK `AvatarPerformance` stats when available, or separate PC vs Android/Quest rank estimates (excluding `EditorOnly` objects).
+- `textureInfo`: deduplicated GPU memory estimate (`TextureUtil.GetStorageMemorySizeLong`), separating active slots from dormant lilToon module slots, compression state, platform overrides, sorted largest-first.
+- `plugins`: Modular Avatar 1.x component inventory and decoded VRCFury `[SerializeReference]` features (excluding `EditorOnly`).
 
 ## Synced Parameter Budget (256 bits)
-- `Bool`: **1 bit** (when `networkSynced = true`)
+- `Bool`: **1 bit** (when synced)
 - `Int` (0–255): **8 bits**
 - `Float` (-1..1): **8 bits**
-- Unsynced / `localOnly` / `internalParameter`: **0 bits**
-- Remember to add both `VRCExpressionParameters` synced bits **and** Modular Avatar / VRCFury generated synced parameters when estimating total budget.
+- Unsynced (`NotSynced` / `networkSynced = false` / `localOnly = true`): **0 bits**
+- **Important (`internalParameter`)**: In Modular Avatar, `internalParameter = true` only sets `IsHidden = true` and renames the parameter per component instance — if synced (`!localOnly && syncType != NotSynced`), **it still consumes 1 or 8 synced bits** per instance.
+- Remember to combine `VRCExpressionParameters` synced bits **and** Modular Avatar / VRCFury generated synced parameters (deduplicating non-internal names) when estimating total budget.
 
 ## Official VRChat Performance Rank Limits (key metrics)
 | Metric | PC (Ex / Good / Med / Poor) | Android / Quest (Ex / Good / Med / Poor) |

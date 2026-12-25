@@ -258,6 +258,8 @@ namespace UnityMCP.VRChatUtils
                     { "instanceId", avatarRoot.GetInstanceID() },
                     { "isPrefabAsset", context.IsPrefabAsset },
                     { "descriptorType", descriptor.GetType().FullName },
+                    { "inspectionMode", "EditMode" },
+                    { "inspectionNote", "Inspects Edit-mode scene/prefab state prior to NDMF, Modular Avatar, VRCFury, and Avatar Optimizer build passes." },
                     { "installedPackages", GetInstalledPackages() }
                 };
 
@@ -328,8 +330,67 @@ namespace UnityMCP.VRChatUtils
                     result["plugins"] = CollectPluginsSummary(avatarRoot);
                 }
 
+                // Cross-source deduplicated synced parameter budget summary
+                if (includeParameters)
+                {
+                    SerializedProperty paramsProp = VrcSerializedHelper.TryFindTopLevelProperty(descSo, "expressionParameters");
+                    UnityEngine.Object paramsAsset = paramsProp != null ? paramsProp.objectReferenceValue : null;
+                    result["syncedParameterBudgetSummary"] = BuildCombinedSyncedBudget(avatarRoot, paramsAsset);
+                }
+
                 return result;
             }
+        }
+
+        private static Dictionary<string, object> BuildCombinedSyncedBudget(GameObject avatarRoot, UnityEngine.Object paramsAsset)
+        {
+            var combined = new Dictionary<string, int>(StringComparer.Ordinal);
+            int baseBits = 0;
+
+            if (paramsAsset != null)
+            {
+                var so = new SerializedObject(paramsAsset);
+                SerializedProperty parameters = VrcSerializedHelper.TryFindTopLevelProperty(so, "parameters");
+                if (parameters != null && parameters.isArray)
+                {
+                    for (int i = 0; i < parameters.arraySize; i++)
+                    {
+                        SerializedProperty elem = parameters.GetArrayElementAtIndex(i);
+                        string pName = VrcSerializedHelper.TryFindRelativeProperty(elem, "name")?.stringValue;
+                        string vType = VrcSerializedHelper.GetEnumName(VrcSerializedHelper.TryFindRelativeProperty(elem, "valueType"));
+                        SerializedProperty syncedProp = VrcSerializedHelper.TryFindRelativeProperty(elem, "networkSynced");
+                        bool synced = syncedProp == null || syncedProp.boolValue;
+                        int bits = BitCostForType(vType, synced);
+                        baseBits += bits;
+                        if (bits > 0 && !string.IsNullOrEmpty(pName))
+                        {
+                            combined[pName] = combined.TryGetValue(pName, out int existing) ? Math.Max(existing, bits) : bits;
+                        }
+                    }
+                }
+            }
+
+            Dictionary<string, int> maBitsByKey = ModularAvatarHelper.CollectSyncedParameterBits(avatarRoot);
+            int maBitsDeduped = 0;
+            foreach (KeyValuePair<string, int> kv in maBitsByKey)
+            {
+                maBitsDeduped += kv.Value;
+                combined[kv.Key] = combined.TryGetValue(kv.Key, out int existing) ? Math.Max(existing, kv.Value) : kv.Value;
+            }
+
+            int totalUniqueBits = 0;
+            foreach (int b in combined.Values) totalUniqueBits += b;
+
+            return new Dictionary<string, object>
+            {
+                { "baseSyncedBits", baseBits },
+                { "maSyncedBitsDeduped", maBitsDeduped },
+                { "combinedUniqueSyncedBits", totalUniqueBits },
+                { "maxSyncedBits", MaxSyncedParameterBits },
+                { "remainingBits", MaxSyncedParameterBits - totalUniqueBits },
+                { "exceedsLimit", totalUniqueBits > MaxSyncedParameterBits },
+                { "note", "Edit-mode estimate deduplicating non-internal names across VRCExpressionParameters and ModularAvatarParameters (internalParameter entries count per component instance). Does not include ModularAvatarMenuItem auto-params, VRCFury generated params, or custom bit widths." }
+            };
         }
 
         // ==================================================================
@@ -339,8 +400,11 @@ namespace UnityMCP.VRChatUtils
         public static Dictionary<string, object> DumpPlayableLayers(GameObject avatarRoot, SerializedObject descSo)
         {
             var result = new Dictionary<string, object>();
-            result["baseAnimationLayers"] = DumpLayerArray(descSo, "baseAnimationLayers");
-            result["specialAnimationLayers"] = DumpLayerArray(descSo, "specialAnimationLayers");
+            var baseLayers = DumpLayerArray(descSo, "baseAnimationLayers");
+            var specialLayers = DumpLayerArray(descSo, "specialAnimationLayers");
+            result["baseAnimationLayers"] = baseLayers;
+            result["specialAnimationLayers"] = specialLayers;
+            result["writeDefaultsSummary"] = BuildWriteDefaultsSummary(baseLayers, specialLayers);
 
             Animator animator = avatarRoot.GetComponentInChildren<Animator>(true);
             if (animator != null)
@@ -355,6 +419,61 @@ namespace UnityMCP.VRChatUtils
                     : null;
             }
             return result;
+        }
+
+        private static Dictionary<string, object> BuildWriteDefaultsSummary(
+            List<Dictionary<string, object>> baseLayers,
+            List<Dictionary<string, object>> specialLayers)
+        {
+            var wdOn = new List<string>();
+            var wdOff = new List<string>();
+            var mixed = new List<string>();
+            var defaultOff = new List<string>();
+
+            var all = new List<Dictionary<string, object>>(baseLayers.Count + specialLayers.Count);
+            all.AddRange(baseLayers);
+            all.AddRange(specialLayers);
+
+            foreach (var layer in all)
+            {
+                string type = layer.TryGetValue("type", out object t) ? (t as string ?? "?") : "?";
+                string consistency = layer.TryGetValue("wdConsistency", out object c) ? (c as string ?? "") : "";
+                switch (consistency)
+                {
+                    case "AllOn": wdOn.Add(type); break;
+                    case "AllOff": wdOff.Add(type); break;
+                    case "Mixed": mixed.Add(type); break;
+                    case "SdkDefaultOff": defaultOff.Add(type); break;
+                }
+            }
+
+            bool hasMixedWithin = mixed.Count > 0;
+            bool hasCrossLayerMismatch = hasMixedWithin || (wdOn.Count > 0 && (wdOff.Count > 0 || defaultOff.Count > 0));
+            var warnings = new List<string>();
+
+            if (hasMixedWithin)
+            {
+                warnings.Add($"Mixed Write Defaults inside controller(s): {string.Join(", ", mixed)}.");
+            }
+            if (wdOn.Count > 0 && wdOff.Count > 0)
+            {
+                warnings.Add($"Cross-layer Write Defaults mismatch: WD-On ({string.Join(", ", wdOn)}) vs WD-Off ({string.Join(", ", wdOff)}).");
+            }
+            if (wdOn.Count > 0 && defaultOff.Count > 0)
+            {
+                warnings.Add($"Cross-layer Write Defaults risk: WD-On custom layer(s) ({string.Join(", ", wdOn)}) paired with SDK default layer(s) assuming WD-Off ({string.Join(", ", defaultOff)}).");
+            }
+
+            return new Dictionary<string, object>
+            {
+                { "layersWithWdOn", wdOn },
+                { "layersWithWdOff", wdOff },
+                { "layersMixed", mixed },
+                { "defaultLayersAssumingWdOff", defaultOff },
+                { "hasMixedWithinController", hasMixedWithin },
+                { "hasCrossLayerMismatch", hasCrossLayerMismatch },
+                { "warnings", warnings }
+            };
         }
 
         private static List<Dictionary<string, object>> DumpLayerArray(SerializedObject descSo, string propName)
@@ -399,6 +518,11 @@ namespace UnityMCP.VRChatUtils
                 else
                 {
                     entry["controllerName"] = null;
+                    if (isDefaultProp != null && isDefaultProp.boolValue)
+                    {
+                        entry["wdConsistency"] = "SdkDefaultOff";
+                        entry["effectiveWriteDefaults"] = "Off (SDK Default)";
+                    }
                 }
 
                 list.Add(entry);
@@ -526,9 +650,18 @@ namespace UnityMCP.VRChatUtils
 
             long totalVerts = 0, totalTris = 0;
             int skinnedCount = 0, meshRendererCount = 0, materialSlots = 0;
+            int activeRendererCount = 0, inactiveRendererCount = 0, skippedEditorOnlyRenderers = 0;
 
             foreach (Renderer r in renderers)
             {
+                if (VrcSerializedHelper.IsEditorOnlyInHierarchy(r.transform, avatarRoot.transform))
+                {
+                    skippedEditorOnlyRenderers++;
+                    continue;
+                }
+                if (r.gameObject.activeInHierarchy && r.enabled) activeRendererCount++;
+                else inactiveRendererCount++;
+
                 if (r is SkinnedMeshRenderer smr)
                 {
                     skinnedCount++;
@@ -571,10 +704,16 @@ namespace UnityMCP.VRChatUtils
 
             int physBones = 0, physBoneColliders = 0, contacts = 0;
             int colliders = 0, lights = 0, particles = 0, audioSources = 0, cloth = 0, constraints = 0;
+            int skippedEditorOnlyComponents = 0;
 
             foreach (Component c in avatarRoot.GetComponentsInChildren<Component>(true))
             {
                 if (c == null) continue;
+                if (VrcSerializedHelper.IsEditorOnlyInHierarchy(c.transform, avatarRoot.transform))
+                {
+                    skippedEditorOnlyComponents++;
+                    continue;
+                }
                 string t = c.GetType().FullName ?? c.GetType().Name;
                 if (t.IndexOf("VRCPhysBoneCollider", StringComparison.OrdinalIgnoreCase) >= 0) physBoneColliders++;
                 else if (t.IndexOf("VRCPhysBone", StringComparison.OrdinalIgnoreCase) >= 0) physBones++;
@@ -591,6 +730,10 @@ namespace UnityMCP.VRChatUtils
             {
                 { "skinnedMeshCount", skinnedCount },
                 { "meshRendererCount", meshRendererCount },
+                { "activeRendererCount", activeRendererCount },
+                { "inactiveRendererCount", inactiveRendererCount },
+                { "skippedEditorOnlyRenderers", skippedEditorOnlyRenderers },
+                { "skippedEditorOnlyComponents", skippedEditorOnlyComponents },
                 { "uniqueMeshCount", uniqueMeshes.Count },
                 { "uniqueMaterialCount", uniqueMaterials.Count },
                 { "materialSlotCount", materialSlots },
@@ -696,9 +839,15 @@ namespace UnityMCP.VRChatUtils
             var boneSet = new HashSet<Transform>();
             var items = new List<Dictionary<string, object>>();
             long totalVerts = 0, totalTris = 0;
+            int skippedEditorOnlyRenderers = 0;
 
             foreach (Renderer r in renderers)
             {
+                if (VrcSerializedHelper.IsEditorOnlyInHierarchy(r.transform, avatarRoot.transform))
+                {
+                    skippedEditorOnlyRenderers++;
+                    continue;
+                }
                 var item = new Dictionary<string, object>
                 {
                     { "path", VrcSerializedHelper.GetGameObjectPath(r.gameObject) },
@@ -757,7 +906,8 @@ namespace UnityMCP.VRChatUtils
 
             return new Dictionary<string, object>
             {
-                { "rendererCount", renderers.Length },
+                { "rendererCount", items.Count },
+                { "skippedEditorOnlyRenderers", skippedEditorOnlyRenderers },
                 { "uniqueMeshCount", uniqueMeshes.Count },
                 { "uniqueMaterialCount", uniqueMaterials.Count },
                 { "totalVertexCount", totalVerts },
@@ -770,8 +920,14 @@ namespace UnityMCP.VRChatUtils
         public static Dictionary<string, object> CollectTextureInfo(GameObject avatarRoot)
         {
             var uniqueMaterials = new HashSet<Material>();
+            int skippedEditorOnlyRenderers = 0;
             foreach (Renderer r in avatarRoot.GetComponentsInChildren<Renderer>(true))
             {
+                if (VrcSerializedHelper.IsEditorOnlyInHierarchy(r.transform, avatarRoot.transform))
+                {
+                    skippedEditorOnlyRenderers++;
+                    continue;
+                }
                 if (r.sharedMaterials == null) continue;
                 foreach (Material m in r.sharedMaterials)
                 {
@@ -779,64 +935,208 @@ namespace UnityMCP.VRChatUtils
                 }
             }
 
-            var usageCount = new Dictionary<Texture2D, int>();
+            var activeUsageCount = new Dictionary<Texture2D, int>();
+            var dormantUsageCount = new Dictionary<Texture2D, int>();
+            var allTextures = new HashSet<Texture2D>();
+
             foreach (Material m in uniqueMaterials)
             {
                 Shader shader = m.shader;
                 if (shader == null) continue;
+                bool isLilToon = shader.name != null &&
+                                 shader.name.IndexOf("lilToon", StringComparison.OrdinalIgnoreCase) >= 0;
                 try
                 {
                     int propCount = ShaderUtil.GetPropertyCount(shader);
                     for (int i = 0; i < propCount; i++)
                     {
                         if (ShaderUtil.GetPropertyType(shader, i) != ShaderUtil.ShaderPropertyType.TexEnv) continue;
-                        Texture tex = m.GetTexture(ShaderUtil.GetPropertyName(shader, i));
+                        string propName = ShaderUtil.GetPropertyName(shader, i);
+                        Texture tex = m.GetTexture(propName);
                         if (tex is Texture2D tex2d)
                         {
-                            usageCount.TryGetValue(tex2d, out int cnt);
-                            usageCount[tex2d] = cnt + 1;
+                            allTextures.Add(tex2d);
+                            if (isLilToon && IsDormantLilToonSlot(m, propName))
+                            {
+                                dormantUsageCount.TryGetValue(tex2d, out int dc);
+                                dormantUsageCount[tex2d] = dc + 1;
+                            }
+                            else
+                            {
+                                activeUsageCount.TryGetValue(tex2d, out int ac);
+                                activeUsageCount[tex2d] = ac + 1;
+                            }
                         }
                     }
                 }
                 catch { }
             }
 
-            long totalMem = 0, totalFile = 0;
+            long activeMem = 0, totalAssignedMem = 0, totalFile = 0;
+            int activeTexCount = 0, dormantOnlyCount = 0;
             int compressedCount = 0, uncompressedCount = 0, maxW = 0, maxH = 0;
             var list = new List<Dictionary<string, object>>();
 
-            foreach (KeyValuePair<Texture2D, int> kv in usageCount)
+            foreach (Texture2D tex in allTextures)
             {
-                Texture2D tex = kv.Key;
+                activeUsageCount.TryGetValue(tex, out int activeUses);
+                dormantUsageCount.TryGetValue(tex, out int dormantUses);
+                bool dormantOnly = activeUses == 0 && dormantUses > 0;
+
                 var info = BuildTextureInfo(tex);
-                info["usedByMaterialCount"] = kv.Value;
+                info["usedByMaterialCount"] = activeUses + dormantUses;
+                info["activeUsageCount"] = activeUses;
+                info["dormantUsageCount"] = dormantUses;
+                info["dormantOnly"] = dormantOnly;
                 list.Add(info);
 
                 long mem = Convert.ToInt64(info["estimatedMemoryBytes"]);
                 long file = Convert.ToInt64(info["assetFileBytes"]);
-                totalMem += mem;
+                totalAssignedMem += mem;
                 totalFile += file;
+                if (dormantOnly)
+                {
+                    dormantOnlyCount++;
+                }
+                else
+                {
+                    activeTexCount++;
+                    activeMem += mem;
+                    maxW = Math.Max(maxW, tex.width);
+                    maxH = Math.Max(maxH, tex.height);
+                }
                 if ((bool)info["compressed"]) compressedCount++;
                 else uncompressedCount++;
-                maxW = Math.Max(maxW, tex.width);
-                maxH = Math.Max(maxH, tex.height);
             }
 
-            // Sort largest VRAM consumers first
-            list = list.OrderByDescending(i => Convert.ToInt64(i["estimatedMemoryBytes"])).ToList();
+            // Sort active textures first, then largest VRAM consumers first
+            list = list
+                .OrderBy(i => (bool)i["dormantOnly"] ? 1 : 0)
+                .ThenByDescending(i => Convert.ToInt64(i["estimatedMemoryBytes"]))
+                .ToList();
 
             return new Dictionary<string, object>
             {
                 { "textureCount", list.Count },
+                { "activeTextureCount", activeTexCount },
+                { "dormantOnlyTextureCount", dormantOnlyCount },
+                { "skippedEditorOnlyRenderers", skippedEditorOnlyRenderers },
                 { "compressedTextureCount", compressedCount },
                 { "uncompressedTextureCount", uncompressedCount },
-                { "totalEstimatedMemoryBytes", totalMem },
-                { "totalEstimatedMemoryMB", Math.Round(totalMem / (1024.0 * 1024.0), 2) },
+                { "totalEstimatedMemoryBytes", activeMem },
+                { "totalEstimatedMemoryMB", Math.Round(activeMem / (1024.0 * 1024.0), 2) },
+                { "activeEstimatedMemoryBytes", activeMem },
+                { "activeEstimatedMemoryMB", Math.Round(activeMem / (1024.0 * 1024.0), 2) },
+                { "totalAssignedMemoryBytes", totalAssignedMem },
+                { "totalAssignedMemoryMB", Math.Round(totalAssignedMem / (1024.0 * 1024.0), 2) },
                 { "totalAssetFileBytes", totalFile },
                 { "maxTextureWidth", maxW },
                 { "maxTextureHeight", maxH },
                 { "textures", list }
             };
+        }
+
+        private static bool IsPropertyOff(Material mat, string toggleProp)
+        {
+            return mat.HasProperty(toggleProp) && mat.GetFloat(toggleProp) < 0.5f;
+        }
+
+        private static bool IsDormantLilToonSlot(Material mat, string propName)
+        {
+            switch (propName)
+            {
+                case "_DitherTex":
+                    return IsPropertyOff(mat, "_UseDither");
+
+                case "_Main2ndTex":
+                case "_Main2ndBlendMask":
+                case "_Main2ndDissolveMask":
+                case "_Main2ndDissolveNoiseMask":
+                    return IsPropertyOff(mat, "_UseMain2ndTex");
+
+                case "_Main3rdTex":
+                case "_Main3rdBlendMask":
+                case "_Main3rdDissolveMask":
+                case "_Main3rdDissolveNoiseMask":
+                    return IsPropertyOff(mat, "_UseMain3rdTex");
+
+                case "_AlphaMask":
+                    return IsPropertyOff(mat, "_AlphaMaskMode");
+
+                case "_BumpMap":
+                    return IsPropertyOff(mat, "_UseBumpMap");
+
+                case "_Bump2ndMap":
+                case "_Bump2ndScaleMask":
+                    return IsPropertyOff(mat, "_UseBump2ndMap");
+
+                case "_AnisotropyTangentMap":
+                case "_AnisotropyScaleMask":
+                case "_AnisotropyShiftNoiseMask":
+                    return IsPropertyOff(mat, "_UseAnisotropy");
+
+                case "_BacklightColorTex":
+                    return IsPropertyOff(mat, "_UseBacklight");
+
+                case "_ShadowStrengthMask":
+                case "_ShadowBorderMask":
+                case "_ShadowBlurMask":
+                case "_ShadowColorTex":
+                case "_Shadow2ndColorTex":
+                case "_Shadow3rdColorTex":
+                    return IsPropertyOff(mat, "_UseShadow");
+
+                case "_RimShadeMask":
+                    return IsPropertyOff(mat, "_UseRimShade");
+
+                case "_SmoothnessTex":
+                case "_MetallicGlossMap":
+                case "_ReflectionColorTex":
+                case "_ReflectionCubeTex":
+                    return IsPropertyOff(mat, "_UseReflection");
+
+                case "_MatCapTex":
+                case "_MatCapBlendMask":
+                    return IsPropertyOff(mat, "_UseMatCap");
+                case "_MatCapBumpMap":
+                    return IsPropertyOff(mat, "_UseMatCap") || IsPropertyOff(mat, "_MatCapCustomNormal");
+
+                case "_MatCap2ndTex":
+                case "_MatCap2ndBlendMask":
+                    return IsPropertyOff(mat, "_UseMatCap2nd");
+                case "_MatCap2ndBumpMap":
+                    return IsPropertyOff(mat, "_UseMatCap2nd") || IsPropertyOff(mat, "_MatCap2ndCustomNormal");
+
+                case "_RimColorTex":
+                    return IsPropertyOff(mat, "_UseRim");
+
+                case "_GlitterColorTex":
+                    return IsPropertyOff(mat, "_UseGlitter");
+                case "_GlitterShapeTex":
+                    return IsPropertyOff(mat, "_UseGlitter") || IsPropertyOff(mat, "_GlitterApplyShape");
+
+                case "_EmissionMap":
+                case "_EmissionBlendMask":
+                    return IsPropertyOff(mat, "_UseEmission");
+                case "_EmissionGradTex":
+                    return IsPropertyOff(mat, "_UseEmission") || IsPropertyOff(mat, "_EmissionUseGrad");
+
+                case "_Emission2ndMap":
+                case "_Emission2ndBlendMask":
+                    return IsPropertyOff(mat, "_UseEmission2nd");
+                case "_Emission2ndGradTex":
+                    return IsPropertyOff(mat, "_UseEmission2nd") || IsPropertyOff(mat, "_Emission2ndUseGrad");
+
+                case "_ParallaxMap":
+                    return IsPropertyOff(mat, "_UseParallax");
+
+                case "_AudioLinkMask":
+                case "_AudioLinkLocalMap":
+                    return IsPropertyOff(mat, "_UseAudioLink");
+
+                default:
+                    return false;
+            }
         }
 
         private static Dictionary<string, object> BuildTextureInfo(Texture2D tex)
@@ -1087,7 +1387,9 @@ namespace UnityMCP.VRChatUtils
                     if (control == null || !control.ContainsKey("name"))
                         throw new ArgumentException("Adding a control requires control[\"name\"].");
                     controls.InsertArrayElementAtIndex(controls.arraySize);
-                    ApplyControlFields(controls.GetArrayElementAtIndex(controls.arraySize - 1), control);
+                    SerializedProperty addedControl = controls.GetArrayElementAtIndex(controls.arraySize - 1);
+                    ResetMenuControlElement(addedControl);
+                    ApplyControlFields(addedControl, control);
                     break;
                 case "update":
                     {
@@ -1155,7 +1457,17 @@ namespace UnityMCP.VRChatUtils
             UnityEngine.Object menu,
             bool recursive,
             int maxDepth,
-            HashSet<UnityEngine.Object> visited)
+            HashSet<UnityEngine.Object> activeStack)
+        {
+            return DumpMenuAssetInternal(menu, recursive, maxDepth, activeStack ?? new HashSet<UnityEngine.Object>(), new[] { 200 });
+        }
+
+        private static Dictionary<string, object> DumpMenuAssetInternal(
+            UnityEngine.Object menu,
+            bool recursive,
+            int maxDepth,
+            HashSet<UnityEngine.Object> activeStack,
+            int[] remainingExpansions)
         {
             var result = new Dictionary<string, object>
             {
@@ -1163,66 +1475,116 @@ namespace UnityMCP.VRChatUtils
                 { "path", AssetDatabase.GetAssetPath(menu) }
             };
 
-            if (!visited.Add(menu))
+            if (!activeStack.Add(menu))
             {
                 result["cycleDetected"] = true;
                 return result;
             }
 
-            var so = new SerializedObject(menu);
-            SerializedProperty controls = VrcSerializedHelper.TryFindTopLevelProperty(so, "controls");
-            if (controls == null)
+            try
             {
-                result["error"] = "No 'controls' property found.";
+                var so = new SerializedObject(menu);
+                SerializedProperty controls = VrcSerializedHelper.TryFindTopLevelProperty(so, "controls");
+                if (controls == null)
+                {
+                    result["error"] = "No 'controls' property found.";
+                    return result;
+                }
+
+                var controlList = new List<Dictionary<string, object>>();
+                for (int i = 0; i < controls.arraySize; i++)
+                {
+                    SerializedProperty elem = controls.GetArrayElementAtIndex(i);
+                    var c = new Dictionary<string, object> { { "index", i } };
+
+                    c["name"] = VrcSerializedHelper.TryFindRelativeProperty(elem, "name")?.stringValue;
+                    c["type"] = VrcSerializedHelper.GetEnumName(VrcSerializedHelper.TryFindRelativeProperty(elem, "type"));
+
+                    SerializedProperty paramProp = VrcSerializedHelper.TryFindRelativeProperty(elem, "parameter");
+                    if (paramProp != null)
+                    {
+                        c["parameter"] = VrcSerializedHelper.TryFindRelativeProperty(paramProp, "name")?.stringValue;
+                    }
+
+                    SerializedProperty valProp = VrcSerializedHelper.TryFindRelativeProperty(elem, "value");
+                    if (valProp != null) c["value"] = valProp.floatValue;
+
+                    SerializedProperty subMenuProp = VrcSerializedHelper.TryFindRelativeProperty(elem, "subMenu");
+                    if (subMenuProp != null && subMenuProp.objectReferenceValue != null)
+                    {
+                        UnityEngine.Object sub = subMenuProp.objectReferenceValue;
+                        c["subMenuPath"] = AssetDatabase.GetAssetPath(sub);
+                        if (recursive && maxDepth > 0)
+                        {
+                            if (remainingExpansions[0] > 0)
+                            {
+                                remainingExpansions[0]--;
+                                c["subMenu"] = DumpMenuAssetInternal(sub, true, maxDepth - 1, activeStack, remainingExpansions);
+                            }
+                            else
+                            {
+                                c["subMenuTruncated"] = true;
+                            }
+                        }
+                    }
+
+                    SerializedProperty subParams = VrcSerializedHelper.TryFindRelativeProperty(elem, "subParameters");
+                    if (subParams != null && subParams.arraySize > 0)
+                    {
+                        var spList = new List<string>();
+                        for (int j = 0; j < subParams.arraySize; j++)
+                        {
+                            spList.Add(VrcSerializedHelper.TryFindRelativeProperty(subParams.GetArrayElementAtIndex(j), "name")?.stringValue);
+                        }
+                        c["subParameters"] = spList;
+                    }
+
+                    controlList.Add(c);
+                }
+
+                result["controlCount"] = controlList.Count;
+                result["controls"] = controlList;
                 return result;
             }
-
-            var controlList = new List<Dictionary<string, object>>();
-            for (int i = 0; i < controls.arraySize; i++)
+            finally
             {
-                SerializedProperty elem = controls.GetArrayElementAtIndex(i);
-                var c = new Dictionary<string, object> { { "index", i } };
+                // Backtrack so shared submenus in a DAG are expanded again rather than falsely flagged as cycles.
+                activeStack.Remove(menu);
+            }
+        }
 
-                c["name"] = VrcSerializedHelper.TryFindRelativeProperty(elem, "name")?.stringValue;
-                c["type"] = VrcSerializedHelper.GetEnumName(VrcSerializedHelper.TryFindRelativeProperty(elem, "type"));
+        // Unity's InsertArrayElementAtIndex clones the previous element in non-empty arrays.
+        // Reset every field explicitly so a Toggle added after a SubMenu doesn't inherit subMenu/icon/etc.
+        private static void ResetMenuControlElement(SerializedProperty elem)
+        {
+            SerializedProperty nameProp = VrcSerializedHelper.TryFindRelativeProperty(elem, "name");
+            if (nameProp != null) nameProp.stringValue = "";
 
-                SerializedProperty paramProp = VrcSerializedHelper.TryFindRelativeProperty(elem, "parameter");
-                if (paramProp != null)
-                {
-                    c["parameter"] = VrcSerializedHelper.TryFindRelativeProperty(paramProp, "name")?.stringValue;
-                }
+            SerializedProperty iconProp = VrcSerializedHelper.TryFindRelativeProperty(elem, "icon");
+            if (iconProp != null) iconProp.objectReferenceValue = null;
 
-                SerializedProperty valProp = VrcSerializedHelper.TryFindRelativeProperty(elem, "value");
-                if (valProp != null) c["value"] = valProp.floatValue;
+            SerializedProperty typeProp = VrcSerializedHelper.TryFindRelativeProperty(elem, "type");
+            if (typeProp != null && typeProp.propertyType == SerializedPropertyType.Enum)
+                VrcSerializedHelper.SetEnumByName(typeProp, "Button");
 
-                SerializedProperty subMenuProp = VrcSerializedHelper.TryFindRelativeProperty(elem, "subMenu");
-                if (subMenuProp != null && subMenuProp.objectReferenceValue != null)
-                {
-                    UnityEngine.Object sub = subMenuProp.objectReferenceValue;
-                    c["subMenuPath"] = AssetDatabase.GetAssetPath(sub);
-                    if (recursive && maxDepth > 0)
-                    {
-                        c["subMenu"] = DumpMenuAsset(sub, true, maxDepth - 1, visited);
-                    }
-                }
-
-                SerializedProperty subParams = VrcSerializedHelper.TryFindRelativeProperty(elem, "subParameters");
-                if (subParams != null && subParams.arraySize > 0)
-                {
-                    var spList = new List<string>();
-                    for (int j = 0; j < subParams.arraySize; j++)
-                    {
-                        spList.Add(VrcSerializedHelper.TryFindRelativeProperty(subParams.GetArrayElementAtIndex(j), "name")?.stringValue);
-                    }
-                    c["subParameters"] = spList;
-                }
-
-                controlList.Add(c);
+            SerializedProperty paramProp = VrcSerializedHelper.TryFindRelativeProperty(elem, "parameter");
+            if (paramProp != null)
+            {
+                SerializedProperty pName = VrcSerializedHelper.TryFindRelativeProperty(paramProp, "name");
+                if (pName != null) pName.stringValue = "";
             }
 
-            result["controlCount"] = controlList.Count;
-            result["controls"] = controlList;
-            return result;
+            SerializedProperty valProp = VrcSerializedHelper.TryFindRelativeProperty(elem, "value");
+            if (valProp != null) valProp.floatValue = 1f;
+
+            SerializedProperty subMenuProp = VrcSerializedHelper.TryFindRelativeProperty(elem, "subMenu");
+            if (subMenuProp != null) subMenuProp.objectReferenceValue = null;
+
+            SerializedProperty subParamsProp = VrcSerializedHelper.TryFindRelativeProperty(elem, "subParameters");
+            if (subParamsProp != null && subParamsProp.isArray) subParamsProp.ClearArray();
+
+            SerializedProperty labelsProp = VrcSerializedHelper.TryFindRelativeProperty(elem, "labels");
+            if (labelsProp != null && labelsProp.isArray) labelsProp.ClearArray();
         }
 
         private static void ApplyControlFields(SerializedProperty elem, IDictionary<string, object> ctrl)
@@ -1314,7 +1676,9 @@ namespace UnityMCP.VRChatUtils
                     if (parameter == null || !parameter.ContainsKey("name"))
                         throw new ArgumentException("Adding a parameter requires parameter[\"name\"].");
                     parameters.InsertArrayElementAtIndex(parameters.arraySize);
-                    ApplyParameterFields(parameters.GetArrayElementAtIndex(parameters.arraySize - 1), parameter);
+                    SerializedProperty addedParam = parameters.GetArrayElementAtIndex(parameters.arraySize - 1);
+                    ResetExpressionParameterElement(addedParam);
+                    ApplyParameterFields(addedParam, parameter);
                     break;
                 case "update":
                     {
@@ -1400,6 +1764,26 @@ namespace UnityMCP.VRChatUtils
             result["exceedsLimit"] = bitsUsed > MaxSyncedParameterBits;
             result["parameters"] = list;
             return result;
+        }
+
+        // Unity's InsertArrayElementAtIndex clones the previous element in non-empty arrays.
+        private static void ResetExpressionParameterElement(SerializedProperty elem)
+        {
+            SerializedProperty nameProp = VrcSerializedHelper.TryFindRelativeProperty(elem, "name");
+            if (nameProp != null) nameProp.stringValue = "";
+
+            SerializedProperty typeProp = VrcSerializedHelper.TryFindRelativeProperty(elem, "valueType");
+            if (typeProp != null && typeProp.propertyType == SerializedPropertyType.Enum)
+                VrcSerializedHelper.SetEnumByName(typeProp, "Int");
+
+            SerializedProperty defProp = VrcSerializedHelper.TryFindRelativeProperty(elem, "defaultValue");
+            if (defProp != null) defProp.floatValue = 0f;
+
+            SerializedProperty savedProp = VrcSerializedHelper.TryFindRelativeProperty(elem, "saved");
+            if (savedProp != null) savedProp.boolValue = true;
+
+            SerializedProperty syncedProp = VrcSerializedHelper.TryFindRelativeProperty(elem, "networkSynced");
+            if (syncedProp != null) syncedProp.boolValue = true;
         }
 
         private static void ApplyParameterFields(SerializedProperty elem, IDictionary<string, object> param)

@@ -7,7 +7,7 @@ export class InspectAvatarTool implements Tool {
     return {
       name: "inspect_avatar",
       description:
-        "Inspect a VRChat Avatar 3.0 object in one read-only call: descriptor & blueprint metadata, Playable Layers (base/special + Write Defaults consistency), Expressions Menu tree, Expression Parameters + 256-bit synced budget, Performance Stats (SDK preferred, PC & Android/Quest fallback), Render/Mesh summary, Texture/VRAM & compression audit, installed VRChat/NDMF/shader packages, Modular Avatar 1.x summary, and decoded VRCFury [SerializeReference] features. Omit target to auto-select the sole active scene avatar (or list candidates if 0 or >1). Oversized results are paged via get_command_page.",
+        "Read-only Edit-mode (pre-NDMF build) inspection of a VRChat Avatar 3.0 object in one call: descriptor & blueprint metadata, Playable Layers (base/special + per-layer and cross-layer Write Defaults summary), Expressions Menu tree (DAG-safe), Expression Parameters + cross-source deduplicated 256-bit synced budget estimate, Performance Stats (SDK preferred, PC & Android/Quest fallback excluding EditorOnly), Render/Mesh summary, Texture/VRAM & compression audit (separating active vs dormant lilToon slots), installed VRChat/NDMF/shader packages, Modular Avatar 1.x summary, and decoded VRCFury [SerializeReference] features. Omit target to auto-select the sole active scene avatar (or list candidates if 0 or >1). Oversized results are paged via get_command_page.",
       category: "VRChat Avatars",
       tags: [
         "unity",
