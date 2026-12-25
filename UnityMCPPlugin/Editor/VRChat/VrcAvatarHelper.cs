@@ -889,7 +889,7 @@ namespace UnityMCP.VRChatUtils
 
             var triR = Rate(tris, 7500, 10000, 15000, 20000);
             var boneR = Rate(bones, 75, 90, 150, 150);
-            var matR = Rate(mats, 1, 2, 4, 4);
+            var matR = Rate(mats, 1, 1, 2, 4);
             var pbR = Rate(pbs, 0, 4, 6, 8);
 
             return new Dictionary<string, object>

@@ -23,7 +23,7 @@ Use the read-only `inspect_avatar` tool before editing an avatar. Note that it i
 | --- | --- | --- |
 | Triangles | 32k / 70k / 70k / 70k | 7.5k / 10k / 15k / 20k |
 | Skinned/Mesh Bones | 75 / 150 / 256 / 400 | 75 / 90 / 150 / 150 |
-| Material Slots | 4 / 8 / 16 / 32 | 1 / 2 / 4 / 4 |
+| Material Slots | 4 / 8 / 16 / 32 | 1 / 1 / 2 / 4 |
 | PhysBone Components | 4 / 8 / 16 / 32 | 0 / 4 / 6 / 8 |
 
 ## Safe Backup Workflow
