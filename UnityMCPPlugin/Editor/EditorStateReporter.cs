@@ -87,12 +87,25 @@ namespace UnityMCP.Editor
                     assets = Cap(GetAssetPaths())
                 };
 
+                bool isTransitioning = EditorApplication.isPlayingOrWillChangePlaymode != EditorApplication.isPlaying;
+                string playModeState = isTransitioning
+                    ? "Transitioning"
+                    : (EditorApplication.isPaused ? "Paused" : (EditorApplication.isPlaying ? "Playing" : "Stopped"));
+                string inspectionMode = isTransitioning
+                    ? "Transitioning"
+                    : (EditorApplication.isPlaying ? "PlayMode" : "EditMode");
+
                 return new
                 {
                     activeGameObjects = Cap(activeGameObjects),
                     activeGameObjectCount = activeGameObjects.Count,
                     selectedObjects,
-                    playModeState = EditorApplication.isPlaying ? "Playing" : "Stopped",
+                    playModeState,
+                    inspectionMode,
+                    isCompiling = EditorApplication.isCompiling,
+                    isUpdating = EditorApplication.isUpdating,
+                    activeScenePath = currentScene.IsValid() ? currentScene.path : "",
+                    activeSceneDirty = currentScene.IsValid() && currentScene.isDirty,
                     sceneHierarchy,
                     projectStructure
                 };

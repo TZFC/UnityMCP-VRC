@@ -86,7 +86,10 @@ namespace UnityMCP.VRChatUtils
         // Discovery & Inspection
         // ==================================================================
 
-        public static List<Dictionary<string, object>> FindAvatars(bool includePrefabAssets = false, int limit = 50)
+        public static List<Dictionary<string, object>> FindAvatars(
+            bool includePrefabAssets = false,
+            int limit = 50,
+            List<Dictionary<string, object>> skippedPrefabs = null)
         {
             var avatars = new List<Dictionary<string, object>>();
             Type descType = DescriptorType;
@@ -126,7 +129,15 @@ namespace UnityMCP.VRChatUtils
                             });
                         }
                     }
-                    catch { }
+                    catch (Exception ex)
+                    {
+                        Debug.LogWarning($"[UnityMCP] Skipped prefab '{path}' during avatar scan: {ex.Message}");
+                        skippedPrefabs?.Add(new Dictionary<string, object>
+                        {
+                            { "path", path },
+                            { "reason", ex.Message }
+                        });
+                    }
                     finally
                     {
                         if (contents != null) PrefabUtility.UnloadPrefabContents(contents);
@@ -236,7 +247,8 @@ namespace UnityMCP.VRChatUtils
             string resolvedTarget = target;
             if (string.IsNullOrWhiteSpace(resolvedTarget))
             {
-                var found = FindAvatars(includePrefabAvatars, 50);
+                var skippedPrefabs = new List<Dictionary<string, object>>();
+                var found = FindAvatars(includePrefabAvatars, 50, skippedPrefabs);
                 var activeSceneAvatars = found
                     .Where(a => a.TryGetValue("isPrefabAsset", out object p) && p is bool pb && !pb)
                     .Where(a => a.TryGetValue("activeInHierarchy", out object act) && act is bool ab && ab)
@@ -248,13 +260,16 @@ namespace UnityMCP.VRChatUtils
                 }
                 else
                 {
-                    return new Dictionary<string, object>
+                    var resp = new Dictionary<string, object>
                     {
                         { "error", activeSceneAvatars.Count == 0
                             ? "No active avatar found in the scene. Pass 'target' explicitly (e.g. name, path, #instanceId, or Assets/...prefab)."
                             : $"Multiple active avatars ({activeSceneAvatars.Count}) found in the scene. Pass 'target' to choose one." },
                         { "avatars", found }
                     };
+                    if (skippedPrefabs.Count > 0)
+                        resp["skippedPrefabs"] = skippedPrefabs;
+                    return resp;
                 }
             }
 
@@ -1842,7 +1857,11 @@ namespace UnityMCP.VRChatUtils
             so.ApplyModifiedProperties();
             EditorUtility.SetDirty(menu);
             AssetDatabase.SaveAssets();
-            return DumpMenuAsset(menu, false, 0, new HashSet<UnityEngine.Object>());
+            var result = DumpMenuAsset(menu, false, 0, new HashSet<UnityEngine.Object>());
+            result["applied"] = true;
+            result["assetSaved"] = true;
+            result["sceneDirty"] = false;
+            return result;
         }
 
         public static Dictionary<string, object> BindMenuAndParameters(
@@ -2129,13 +2148,65 @@ namespace UnityMCP.VRChatUtils
             switch (act)
             {
                 case "add":
-                    if (parameter == null || !parameter.ContainsKey("name"))
-                        throw new ArgumentException("Adding a parameter requires parameter[\"name\"].");
-                    parameters.InsertArrayElementAtIndex(parameters.arraySize);
-                    SerializedProperty addedParam = parameters.GetArrayElementAtIndex(parameters.arraySize - 1);
-                    ResetExpressionParameterElement(addedParam);
-                    ApplyParameterFields(addedParam, parameter);
-                    break;
+                    {
+                        if (parameter == null || !parameter.ContainsKey("name"))
+                            throw new ArgumentException("Adding a parameter requires parameter[\"name\"].");
+                        string addName = VrcSerializedHelper.ToText(parameter["name"]);
+                        if (string.IsNullOrEmpty(addName))
+                            throw new ArgumentException("Parameter name cannot be empty.");
+                        for (int i = 0; i < parameters.arraySize; i++)
+                        {
+                            SerializedProperty np = VrcSerializedHelper.TryFindRelativeProperty(parameters.GetArrayElementAtIndex(i), "name");
+                            if (np != null && string.Equals(np.stringValue, addName, StringComparison.Ordinal))
+                                throw new InvalidOperationException($"Parameter '{addName}' already exists at index {i} (use 'update' or 'upsert').");
+                        }
+                        parameters.InsertArrayElementAtIndex(parameters.arraySize);
+                        SerializedProperty addedParam = parameters.GetArrayElementAtIndex(parameters.arraySize - 1);
+                        ResetExpressionParameterElement(addedParam);
+                        ApplyParameterFields(addedParam, parameter);
+                        break;
+                    }
+                case "upsert":
+                    {
+                        string upsertName = !string.IsNullOrEmpty(name)
+                            ? name
+                            : (parameter != null && parameter.TryGetValue("name", out object un) ? VrcSerializedHelper.ToText(un) : null);
+                        if (index >= 0)
+                        {
+                            int idx = ResolveArrayIndex(parameters, index, "name", upsertName, "parameter");
+                            ApplyParameterFields(parameters.GetArrayElementAtIndex(idx), parameter);
+                        }
+                        else
+                        {
+                            if (string.IsNullOrEmpty(upsertName))
+                                throw new ArgumentException("Upserting a parameter requires name or parameter[\"name\"].");
+                            var matches = new List<int>();
+                            for (int i = 0; i < parameters.arraySize; i++)
+                            {
+                                SerializedProperty np = VrcSerializedHelper.TryFindRelativeProperty(parameters.GetArrayElementAtIndex(i), "name");
+                                if (np != null && string.Equals(np.stringValue, upsertName, StringComparison.Ordinal))
+                                    matches.Add(i);
+                            }
+                            if (matches.Count > 1)
+                                throw new InvalidOperationException($"Parameter name '{upsertName}' matched duplicate entries at indices [{string.Join(", ", matches)}]; specify index explicitly.");
+                            if (matches.Count == 1)
+                            {
+                                ApplyParameterFields(parameters.GetArrayElementAtIndex(matches[0]), parameter);
+                            }
+                            else
+                            {
+                                if (parameter == null)
+                                    throw new ArgumentException("Adding a new parameter via upsert requires parameter dictionary.");
+                                var fields = new Dictionary<string, object>(parameter);
+                                if (!fields.ContainsKey("name")) fields["name"] = upsertName;
+                                parameters.InsertArrayElementAtIndex(parameters.arraySize);
+                                SerializedProperty addedParam = parameters.GetArrayElementAtIndex(parameters.arraySize - 1);
+                                ResetExpressionParameterElement(addedParam);
+                                ApplyParameterFields(addedParam, fields);
+                            }
+                        }
+                        break;
+                    }
                 case "update":
                     {
                         int idx = ResolveArrayIndex(parameters, index, "name", name, "parameter");
@@ -2149,13 +2220,17 @@ namespace UnityMCP.VRChatUtils
                         break;
                     }
                 default:
-                    throw new ArgumentException($"Invalid action '{action}' (expected add, update, or remove).");
+                    throw new ArgumentException($"Invalid action '{action}' (expected add, upsert, update, or remove).");
             }
 
             so.ApplyModifiedProperties();
             EditorUtility.SetDirty(asset);
             AssetDatabase.SaveAssets();
-            return DumpParametersAsset(asset);
+            var result = DumpParametersAsset(asset);
+            result["applied"] = true;
+            result["assetSaved"] = true;
+            result["sceneDirty"] = false;
+            return result;
         }
 
         public static int BitCostForType(string valueType, bool networkSynced = true, int bitWidth = 0)

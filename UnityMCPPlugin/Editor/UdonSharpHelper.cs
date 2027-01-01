@@ -159,7 +159,7 @@ namespace UnityMCP.VRChatUtils
         /// to actually attach a working component.
         /// </summary>
         [Obsolete("Creates only the program asset. Use AddUdonSharpComponent(go, type, fields) to attach a fully-wired component.")]
-        public static string CreateAsset(string scriptPath)
+        public static string CreateAsset(string scriptPath, bool overwrite = false)
         {
             RequireUdonSharp();
             if (string.IsNullOrEmpty(scriptPath) || !scriptPath.EndsWith(".cs", StringComparison.OrdinalIgnoreCase))
@@ -170,7 +170,7 @@ namespace UnityMCP.VRChatUtils
             if (cls == null)
                 throw new InvalidOperationException($"No compiled UdonSharpBehaviour at {scriptPath} (it must compile before a program asset can be made).");
 
-            EnsureProgramAsset(cls);
+            EnsureProgramAsset(cls, overwrite);
             return Path.ChangeExtension(scriptPath, ".asset");
         }
 

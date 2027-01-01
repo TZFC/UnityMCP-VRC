@@ -46,10 +46,12 @@ return VrcAvatarHelper.BackupAvatar(); // or BackupAvatar("MyAvatar")
 All helpers use zero-compile-dependency reflection + `SerializedObject` + `Undo`.
 
 ```csharp
-// Add a Bool parameter to a VRCExpressionParameters asset (use bitWidth 2-8 for Int/Float)
+// Add a Bool parameter to a VRCExpressionParameters asset (use bitWidth 2-8 for Int/Float).
+// "add" rejects exact-case duplicate names; use "upsert" to update if present or add if missing.
+// Returns explicit receipt fields: applied, assetSaved, sceneDirty.
 VrcAvatarHelper.SetParameter(
     "Assets/MyAvatar/Parameters.asset",
-    "add",
+    "add", // or "upsert" / "update" / "remove"
     parameter: new System.Collections.Generic.Dictionary<string, object> {
         { "name", "MyToggle" },
         { "valueType", "Bool" },
