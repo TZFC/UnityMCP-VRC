@@ -38,14 +38,16 @@ export class ListUnityInstancesTool implements Tool {
   }
 
   async execute(_args: any, context: ToolContext) {
-    const live = (await context.registry.list()).filter((i) => i.live);
+    const all = await context.registry.list();
+    const live = all.filter((i) => i.live);
+    const reloading = all.filter((i) => i.status === "reloading");
     const selected = context.session.get();
 
     const isSelected = (instanceId: string, name: string) =>
       selected != null &&
       (instanceId === selected || name.toLowerCase() === selected.toLowerCase());
 
-    if (live.length === 0) {
+    if (live.length === 0 && reloading.length === 0) {
       return {
         content: [
           {
@@ -58,7 +60,7 @@ export class ListUnityInstancesTool implements Tool {
       };
     }
 
-    const payload = {
+    const payload: Record<string, unknown> = {
       selected: selected ?? null,
       count: live.length,
       instances: live.map((i) => ({
@@ -67,9 +69,23 @@ export class ListUnityInstancesTool implements Tool {
         projectPath: i.projectPath,
         port: i.port,
         unityVersion: i.unityVersion,
+        status: i.status,
         isSelected: isSelected(i.instanceId, i.name),
       })),
     };
+
+    if (reloading.length > 0) {
+      payload.reloadingInstances = reloading.map((i) => ({
+        instanceId: i.instanceId,
+        name: i.name,
+        projectPath: i.projectPath,
+        port: i.port,
+        pid: i.pid,
+        unityVersion: i.unityVersion,
+        status: i.status,
+        isSelected: isSelected(i.instanceId, i.name),
+      }));
+    }
 
     return {
       content: [{ type: "text", text: JSON.stringify(payload, null, 2) }],

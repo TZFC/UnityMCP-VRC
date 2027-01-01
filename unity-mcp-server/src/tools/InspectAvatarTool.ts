@@ -7,7 +7,7 @@ export class InspectAvatarTool implements Tool {
     return {
       name: "inspect_avatar",
       description:
-        "Read-only Edit-mode (pre-NDMF build) inspection of a VRChat Avatar 3.0 object in one call: descriptor & blueprint metadata, Playable Layers (respecting customizeAnimationLayers, flagging per-layer and cross-layer Write Defaults incl. SdkDefaultOff), Expressions Menu tree (DAG-safe), Expression Parameters + exact NDMF ParameterInfo.ForUI synced bit budget (fallback estimate when NDMF is absent), Performance Stats (SDK preferred, PC & Android/Quest fallback excluding EditorOnly), Render/Mesh summary, Texture/VRAM & compression audit across all Texture types (Texture2D, Cubemap, RenderTexture, CustomRenderTexture) reporting full assigned VRAM alongside activeNonDormantMemoryMB for static lilToon slots, installed VRChat/NDMF/shader packages, Modular Avatar 1.x summary, and decoded VRCFury [SerializeReference] features. Omit target to auto-select the sole active scene avatar (or list candidates if 0 or >1). Oversized results are paged via get_command_page.",
+        "Read-only Edit/Play/Prefab-mode inspection of a VRChat Avatar 3.0 object in one call: descriptor & blueprint metadata (incl. customExpressions), Playable Layers (unwrapping AnimatorOverrideController, respecting customizeAnimationLayers, flagging per-layer and cross-layer Write Defaults incl. SdkDefaultOff), Expressions Menu tree (DAG-safe), Expression Parameters (incl. bitWidth, flippedRepresentation, custom lerp duration) + raw descriptor budget vs NDMF ParameterInfo.ForUI preview subtotal (capturing parameter conflicts and noting VRCFury/non-NDMF generators are excluded; manual fallback when NDMF is absent), Performance Stats (SDK preferred with sdkFallbackReason, PC & Android/Quest partial fallback excluding EditorOnly), Render/Mesh summary, Renderer-material Texture/VRAM & compression audit across all Texture types (Texture2D, Cubemap, RenderTexture, CustomRenderTexture) reporting full assigned VRAM alongside activeNonDormantMemoryMB for static lilToon slots, installed VRChat/NDMF/shader packages, Modular Avatar 1.x summary, and decoded VRCFury [SerializeReference] & legacy config.features entries. Omit target to auto-select the sole active scene avatar (or list candidates if 0 or >1). Oversized results are paged via get_command_page.",
       category: "VRChat Avatars",
       tags: [
         "unity",
@@ -128,8 +128,16 @@ export class InspectAvatarTool implements Tool {
         60_000,
       );
 
-      if (report?.error && !report?.avatars && !report?.installedPackages) {
-        throw new Error(report.error);
+      if (report?.error && !report?.avatars) {
+        return {
+          isError: true,
+          content: [
+            {
+              type: "text",
+              text: pageText(JSON.stringify(report, null, 2)),
+            },
+          ],
+        };
       }
 
       return {

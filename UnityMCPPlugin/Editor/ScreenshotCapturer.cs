@@ -30,12 +30,19 @@ namespace UnityMCP.Editor
                     ? new ScreenshotData()
                     : (JsonConvert.DeserializeObject<ScreenshotData>(dataJson) ?? new ScreenshotData());
 
-                // Deconstruct positionally: tuple element names don't survive generic inference.
-                var (base64, format) = await EditorUtilities
+                var capture = await EditorUtilities
                     .RunOnMainThread(() => CaptureAndEncode(opts))
                     .ConfigureAwait(false);
 
-                return new { base64, format };
+                return new
+                {
+                    base64 = capture.base64,
+                    format = capture.format,
+                    requestedCamera = capture.requestedCamera,
+                    actualCamera = capture.actualCamera,
+                    cameraName = capture.cameraName,
+                    usedFallback = capture.usedFallback
+                };
             }
             catch (Exception e)
             {
@@ -44,18 +51,20 @@ namespace UnityMCP.Editor
             }
         }
 
-        private (string base64, string format) CaptureAndEncode(ScreenshotData opts)
+        private (string base64, string format, string requestedCamera, string actualCamera, string cameraName, bool usedFallback) CaptureAndEncode(ScreenshotData opts)
         {
             string mode = string.IsNullOrEmpty(opts?.camera) ? "scene" : opts.camera.ToLowerInvariant();
             int width = (opts?.width).GetValueOrDefault() > 0 ? opts.width.Value : 1280;
             int height = (opts?.height).GetValueOrDefault() > 0 ? opts.height.Value : 720;
             bool usePng = !string.IsNullOrEmpty(opts?.format) && opts.format.ToLowerInvariant() == "png";
 
-            Camera cam = ResolveCamera(mode);
+            Camera cam = ResolveCamera(mode, out string actualCamera, out bool usedFallback);
             if (cam == null)
             {
                 throw new Exception("No camera available to capture (no active Scene view and no camera in the scene).");
             }
+
+            string cameraName = cam.name;
 
             // Render into an MSAA target, then resolve into a plain RT for ReadPixels.
             RenderTexture rt = new RenderTexture(width, height, 24) { antiAliasing = 4 };
@@ -77,7 +86,7 @@ namespace UnityMCP.Editor
                 tex.Apply();
 
                 byte[] bytes = usePng ? tex.EncodeToPNG() : tex.EncodeToJPG(75);
-                return (Convert.ToBase64String(bytes), usePng ? "png" : "jpg");
+                return (Convert.ToBase64String(bytes), usePng ? "png" : "jpg", mode, actualCamera, cameraName, usedFallback);
             }
             finally
             {
@@ -96,22 +105,49 @@ namespace UnityMCP.Editor
             }
         }
 
-        private Camera ResolveCamera(string mode)
+        private Camera ResolveCamera(string mode, out string actualCamera, out bool usedFallback)
         {
             Camera cam = null;
             if (mode == "game")
             {
                 cam = Camera.main;
-                if (cam == null) cam = UnityEngine.Object.FindObjectOfType<Camera>();
-                if (cam == null) cam = SceneViewCamera();
-            }
-            else
-            {
-                // "scene" (default): prefer what the developer is looking at, fall back to a game camera.
+                if (cam != null)
+                {
+                    actualCamera = "game";
+                    usedFallback = false;
+                    return cam;
+                }
+                cam = UnityEngine.Object.FindObjectOfType<Camera>();
+                if (cam != null)
+                {
+                    actualCamera = "sceneCamera";
+                    usedFallback = true;
+                    return cam;
+                }
                 cam = SceneViewCamera();
-                if (cam == null) cam = Camera.main;
-                if (cam == null) cam = UnityEngine.Object.FindObjectOfType<Camera>();
+                actualCamera = cam != null ? "scene" : null;
+                usedFallback = cam != null;
+                return cam;
             }
+
+            // "scene" (default): prefer what the developer is looking at, fall back to a game camera.
+            cam = SceneViewCamera();
+            if (cam != null)
+            {
+                actualCamera = "scene";
+                usedFallback = false;
+                return cam;
+            }
+            cam = Camera.main;
+            if (cam != null)
+            {
+                actualCamera = "game";
+                usedFallback = true;
+                return cam;
+            }
+            cam = UnityEngine.Object.FindObjectOfType<Camera>();
+            actualCamera = cam != null ? "sceneCamera" : null;
+            usedFallback = cam != null;
             return cam;
         }
 

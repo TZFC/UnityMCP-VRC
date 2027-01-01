@@ -12,6 +12,8 @@ export interface CommandResult {
   errors: string[];
   warnings: string[];
   executionSuccess: boolean;
+  outcomeUnknown?: boolean;
+  requestId?: string;
   errorDetails?: {
     message: string;
     stackTrace: string;
@@ -45,6 +47,12 @@ The code must have a EditorCommand class with a static Execute method that retur
             minimum: 1000,
             maximum: 300000,
             default: 60000,
+          },
+          requestId: {
+            type: "string",
+            description:
+              "Optional caller-supplied correlation ID echoed back in the execution result (including timeouts).",
+            minLength: 1,
           },
         },
         required: ["code"],
@@ -125,10 +133,17 @@ public class EditorCommand
       );
     }
 
-    if (args.timeoutMs !== undefined && typeof args.timeoutMs !== "number") {
+    if (args.timeoutMs !== undefined && (typeof args.timeoutMs !== "number" || !Number.isFinite(args.timeoutMs))) {
       throw new McpError(
         ErrorCode.InvalidParams,
-        "The timeoutMs parameter must be a number",
+        "The timeoutMs parameter must be a finite number",
+      );
+    }
+
+    if (args.requestId !== undefined && typeof args.requestId !== "string") {
+      throw new McpError(
+        ErrorCode.InvalidParams,
+        "The requestId parameter must be a string",
       );
     }
 
@@ -136,8 +151,12 @@ public class EditorCommand
     // or set an absurd one.
     const timeoutMs = Math.min(
       300_000,
-      Math.max(1_000, args.timeoutMs ?? 60_000),
+      Math.max(1_000, Math.round(args.timeoutMs ?? 60_000)),
     );
+    const requestId =
+      typeof args.requestId === "string" && args.requestId.trim().length > 0
+        ? args.requestId.trim()
+        : undefined;
 
     try {
       const commandStartTime = Date.now();
@@ -145,18 +164,70 @@ public class EditorCommand
       // Send the command to Unity and await its result. The payload already carries this command's
       // own scoped logs/errors/warnings (captured plugin-side around the snippet), so there's no
       // separate log buffer to slice here.
+      const payload: { code: string; timeoutMs: number; requestId?: string } = {
+        code: args.code,
+        timeoutMs,
+      };
+      if (requestId) {
+        payload.requestId = requestId;
+      }
+
       const result = await context.unityConnection.sendRequest(
         "executeEditorCommand",
-        { code: args.code },
+        payload,
         timeoutMs,
       );
 
       const executionTime = Date.now() - commandStartTime;
+      const failed = result?.executionSuccess === false;
+
+      if (failed) {
+        const errMsg =
+          result?.errorDetails?.message ||
+          (Array.isArray(result?.errors) && result.errors.length > 0
+            ? String(result.errors[0])
+            : "Unity editor command execution failed.");
+        const errType = result?.errorDetails?.type
+          ? `${result.errorDetails.type}: `
+          : "";
+        const outcomeNote = result?.outcomeUnknown
+          ? " (outcomeUnknown: true — inspect editor/scene state before retrying)"
+          : "";
+        const summary = `Command failed — ${errType}${errMsg}${outcomeNote}`;
+
+        const text = JSON.stringify(
+          {
+            status: "error",
+            summary,
+            executionTime: `${executionTime}ms`,
+            ...(result?.outcomeUnknown ? { outcomeUnknown: true } : {}),
+            ...(requestId || result?.requestId
+              ? { requestId: result?.requestId ?? requestId }
+              : {}),
+            result,
+          },
+          null,
+          2,
+        );
+
+        return {
+          isError: true,
+          content: [
+            {
+              type: "text",
+              text: `${summary}\n\n${pageText(text)}`,
+            },
+          ],
+        };
+      }
 
       const text = JSON.stringify(
         {
           result,
           executionTime: `${executionTime}ms`,
+          ...(requestId || result?.requestId
+            ? { requestId: result?.requestId ?? requestId }
+            : {}),
           status: "success",
         },
         null,

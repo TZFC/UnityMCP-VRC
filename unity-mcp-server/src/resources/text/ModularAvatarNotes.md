@@ -9,11 +9,15 @@ Modular Avatar builds non-destructively at upload/play time via **NDMF** (`naden
   - `nameOrPrefix` (string — legacy MA used `name`)
   - `remapTo` (string)
   - `syncType` (`NotSynced` | `Int` | `Float` | `Bool`)
-  - `defaultValue` (float)
+  - `bitWidth` (int — `0` defaults to `8` for `Int`/`Float`; valid explicit numeric widths are `2..8`, and `Bool` uses `1`)
+  - `representation` (`Default` | `Unsigned` | `Signed`)
+  - `useCustomLerpDuration` (bool)
+  - `customLerpDuration` (float — `0..300`)
+  - `defaultValue` (float — setting `defaultValue` via `ModularAvatarHelper.SetParameter` automatically sets `hasExplicitDefaultValue = true` unless explicitly overridden)
   - `saved` (bool)
   - `isPrefix` (bool)
   - `localOnly` (bool — 0 synced bits)
-  - `internalParameter` (bool — sets `IsHidden = true` and renames per component instance to avoid collisions; **still consumes 1 or 8 synced bits** unless `localOnly: true` or `syncType: NotSynced`)
+  - `internalParameter` (bool — sets `IsHidden = true` and renames per component instance to avoid collisions; **still consumes its synced bits (1 or 2–8)** when synced)
   - `hasExplicitDefaultValue` (bool)
   - `m_overrideAnimatorDefaults` (bool)
 - **`ModularAvatarMergeAnimator`**:
@@ -47,10 +51,11 @@ public class EditorCommand
 {
     public static object Execute()
     {
-        // Add or update an MA parameter (Undo-safe, works on scene objects and .prefab assets)
+        // Add, update, upsert, or remove an MA parameter (Undo-safe, works on scene objects and .prefab assets)
         return ModularAvatarHelper.SetParameter(
             "MyAvatar/Outfit",
-            "add",
+            "upsert",
+            nameOrPrefix: "JacketOn",
             parameter: new Dictionary<string, object> {
                 { "nameOrPrefix", "JacketOn" },
                 { "syncType", "Bool" },
@@ -64,7 +69,7 @@ public class EditorCommand
 
 Other helpers:
 - `ModularAvatarHelper.GetParameters(target)`
-- `ModularAvatarHelper.ConfigureMergeAnimator(target, animatorPath, layerType: "FX", pathMode: "Relative", matchAvatarWriteDefaults: true, deleteAttachedAnimator: true)`
-- `ModularAvatarHelper.ConfigureMenuInstaller(target, menuPath, installTargetMenuPath)`
-- `ModularAvatarHelper.ConfigureBoneProxy(target, humanBodyBone: "Head", attachmentMode: "AsChildKeepWorldPose")`
+- `ModularAvatarHelper.ConfigureMergeAnimator(target, animatorPath, layerType: "FX", pathMode: "Relative", matchAvatarWriteDefaults: true, deleteAttachedAnimator: true, componentIndex: null, createNew: false)`
+- `ModularAvatarHelper.ConfigureMenuInstaller(target, menuPath, installTargetMenuPath, componentIndex: null, createNew: false)` (pass `""` to clear `menuToAppend` or `installTargetMenu`)
+- `ModularAvatarHelper.ConfigureBoneProxy(target, humanBodyBone: "Head", attachmentMode: "AsChildKeepWorldPose", componentIndex: null, createNew: false)` (automatically resets `subPath` to `""` when `boneReference` changes and `subPath` is omitted)
 - `ModularAvatarHelper.SummarizeOnAvatar(avatarGameObject)`

@@ -4,6 +4,10 @@ import { Tool, ToolContext, ToolDefinition } from "./types.js";
 interface ScreenshotResult {
   base64: string;
   format: string;
+  requestedCamera?: string;
+  actualCamera?: string;
+  cameraName?: string;
+  usedFallback?: boolean;
   error?: string;
 }
 
@@ -87,16 +91,25 @@ export class TakeScreenshotTool implements Tool {
       }
 
       const mimeType = result.format === "png" ? "image/png" : "image/jpeg";
+      const content: Array<
+        | { type: "image"; data: string; mimeType: string }
+        | { type: "text"; text: string }
+      > = [
+        {
+          type: "image",
+          data: result.base64,
+          mimeType,
+        },
+      ];
 
-      return {
-        content: [
-          {
-            type: "image",
-            data: result.base64,
-            mimeType,
-          },
-        ],
-      };
+      if (result.usedFallback) {
+        content.push({
+          type: "text",
+          text: `Note: Requested camera '${result.requestedCamera ?? "scene"}' was unavailable; fell back to '${result.actualCamera ?? "unknown"}' (${result.cameraName ?? "unnamed"}).`,
+        });
+      }
+
+      return { content };
     } catch (error) {
       // Surface timeouts as-is (already actionable); wrap anything else.
       if (error instanceof Error && error.message.includes("timed out")) {

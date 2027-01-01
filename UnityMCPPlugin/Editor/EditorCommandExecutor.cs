@@ -19,18 +19,30 @@ namespace UnityMCP.Editor
         public class EditorCommandData
         {
             public string code { get; set; }
+            public int? timeoutMs { get; set; }
+            public string requestId { get; set; }
         }
 
         // Compiles and runs the supplied C# on Unity's main thread and returns the result
-        // payload ({ result, logs, errors, warnings, executionSuccess, [errorDetails] }). The
-        // connection layer serializes this into a "commandResult" message (echoing the request
-        // id) and sends it back to the requesting client. Running on the main thread is required
-        // because the code touches Unity APIs; RunOnMainThread also defers while the Editor is
-        // compiling, so the snippet executes against stable post-compile state.
+        // payload ({ result, logs, errors, warnings, executionSuccess, [requestId], [errorDetails] }).
+        // Running on the main thread is required because the code touches Unity APIs; RunOnMainThread
+        // also defers while the Editor is compiling, so the snippet executes against stable post-compile state.
         public static Task<object> ExecuteAndGetResult(string commandData)
         {
             var commandObj = JsonConvert.DeserializeObject<EditorCommandData>(commandData);
             var code = commandObj?.code;
+            var requestId = string.IsNullOrWhiteSpace(commandObj?.requestId) ? null : commandObj.requestId.Trim();
+
+            int mainThreadTimeoutMs = EditorUtilities.MainThreadTimeoutMs;
+            if (commandObj?.timeoutMs != null)
+            {
+                int clamped = Math.Max(1000, Math.Min(300000, commandObj.timeoutMs.Value));
+                // Keep a short margin below the client HTTP timeout so Unity can return a structured
+                // cancellation/outcomeUnknown payload before the caller aborts the socket.
+                mainThreadTimeoutMs = clamped > 10000
+                    ? clamped - 5000
+                    : (clamped > 2000 ? clamped - 500 : clamped);
+            }
 
             return EditorUtilities.RunOnMainThread<object>(() =>
             {
@@ -72,7 +84,8 @@ namespace UnityMCP.Editor
                         logs = logs,
                         errors = errors,
                         warnings = warnings,
-                        executionSuccess = true
+                        executionSuccess = true,
+                        requestId = requestId
                     };
                 }
                 catch (Exception e)
@@ -88,6 +101,7 @@ namespace UnityMCP.Editor
                         errors = new List<string>(errors) { error },
                         warnings = warnings,
                         executionSuccess = false,
+                        requestId = requestId,
                         errorDetails = new
                         {
                             message = e.Message,
@@ -100,7 +114,7 @@ namespace UnityMCP.Editor
                 {
                     Application.logMessageReceived -= LogHandler;
                 }
-            });
+            }, mainThreadTimeoutMs);
         }
 
         // Two compile backends share one auto-discovered reference list:

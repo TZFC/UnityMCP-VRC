@@ -25,6 +25,7 @@ export interface InstanceRecord {
 
 export interface LiveInstance extends InstanceRecord {
   live: boolean; // did the port answer with a matching instanceId just now?
+  status: "live" | "reloading" | "dead" | "unknown";
 }
 
 // The shared discovery directory, computed identically to the plugin. UNITYMCP_REGISTRY_DIR
@@ -83,15 +84,16 @@ export class InstanceRegistry {
 
   // Records plus a liveness probe. "Live" means the port answered with the SAME instanceId, so we
   // never mistake an unrelated process that reused the port for the instance. A refused connection
-  // means nothing is listening -> the record is orphaned (the Editor crashed without cleanup), so we
-  // delete it. A timeout is left alone (the Editor may just be compiling).
+  // with a dead (or absent) PID means the record is orphaned (the Editor crashed without cleanup),
+  // so we delete it. A refused connection whose PID is still alive is preserved as "reloading"
+  // (e.g. mid-domain-reload). A timeout is left alone (the Editor may just be compiling).
   async list(): Promise<LiveInstance[]> {
     const records = await this.readRecords();
     return Promise.all(
       records.map(async (rec) => {
         const status = await this.probe(rec);
         if (status === "dead") await this.unlink(rec.instanceId);
-        return { ...rec, live: status === "live" };
+        return { ...rec, live: status === "live", status };
       }),
     );
   }
@@ -123,7 +125,9 @@ export class InstanceRegistry {
     );
   }
 
-  private async probe(rec: InstanceRecord): Promise<"live" | "dead" | "unknown"> {
+  private async probe(
+    rec: InstanceRecord,
+  ): Promise<"live" | "reloading" | "dead" | "unknown"> {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), 1500);
     try {
@@ -143,10 +147,26 @@ export class InstanceRegistry {
       return "unknown"; // answered, but it's a different instance (port was reused)
     } catch (err: any) {
       const code = err?.cause?.code ?? err?.code;
-      if (code === "ECONNREFUSED") return "dead";
+      if (code === "ECONNREFUSED") {
+        // Keep the record if the Unity Editor process is still alive (e.g. mid domain-reload).
+        return this.isPidAlive(rec.pid) ? "reloading" : "dead";
+      }
       return "unknown"; // timeout / busy - don't delete, it may be compiling
     } finally {
       clearTimeout(timer);
+    }
+  }
+
+  private isPidAlive(pid?: number): boolean {
+    if (typeof pid !== "number" || !Number.isInteger(pid) || pid <= 0) {
+      return false;
+    }
+    try {
+      process.kill(pid, 0);
+      return true;
+    } catch (err: any) {
+      // EPERM means the process exists but is owned by another user / higher integrity level.
+      return err?.code === "EPERM";
     }
   }
 

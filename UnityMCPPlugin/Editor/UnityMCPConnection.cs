@@ -442,8 +442,19 @@ namespace UnityMCP.Editor
                         }
                         catch (Exception e)
                         {
-                            // e.g. RunOnMainThread timed out (Editor unfocused). Return a failed result
-                            // so the client reports it instead of waiting out its own timeout.
+                            // e.g. RunOnMainThread timed out (Editor unfocused or command still running).
+                            // Return a structured failed result with outcomeUnknown so the client reports it
+                            // accurately instead of waiting out its own socket timeout or blindly retrying.
+                            bool outcomeUnknown = (e is EditorUtilities.MainThreadTimeoutException mte) && mte.OutcomeUnknown;
+                            string requestId = null;
+                            try
+                            {
+                                var parsed = JsonConvert.DeserializeObject<EditorCommandExecutor.EditorCommandData>(dataJson);
+                                if (!string.IsNullOrWhiteSpace(parsed?.requestId))
+                                    requestId = parsed.requestId.Trim();
+                            }
+                            catch { }
+
                             payload = new
                             {
                                 result = (object)null,
@@ -451,6 +462,8 @@ namespace UnityMCP.Editor
                                 errors = new List<string> { e.Message },
                                 warnings = new List<string>(),
                                 executionSuccess = false,
+                                outcomeUnknown = outcomeUnknown,
+                                requestId = requestId,
                                 errorDetails = new { message = e.Message, stackTrace = "", type = e.GetType().Name }
                             };
                         }

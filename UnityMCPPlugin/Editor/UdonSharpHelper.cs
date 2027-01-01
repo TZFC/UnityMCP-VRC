@@ -95,9 +95,10 @@ namespace UnityMCP.VRChatUtils
 
         /// <summary>
         /// Ensure a compiled <c>UdonSharpProgramAsset</c> exists for <paramref name="udonSharpType"/>, creating
-        /// and compiling one next to its .cs if missing. Returns the program asset (as UnityEngine.Object).
+        /// and compiling one next to its .cs if missing. Refuses to overwrite an occupied path unless
+        /// <paramref name="overwrite"/> is true. Returns the program asset (as UnityEngine.Object).
         /// </summary>
-        public static UnityEngine.Object EnsureProgramAsset(Type udonSharpType)
+        public static UnityEngine.Object EnsureProgramAsset(Type udonSharpType, bool overwrite = false)
         {
             RequireUdonSharp();
             if (udonSharpType == null) throw new ArgumentNullException(nameof(udonSharpType));
@@ -112,12 +113,23 @@ namespace UnityMCP.VRChatUtils
             if (scriptPath == null)
                 throw new InvalidOperationException($"Could not find the .cs asset for {udonSharpType.Name} (has it compiled yet?).");
 
+            string assetPath = Path.ChangeExtension(scriptPath, ".asset");
+            bool occupied = AssetDatabase.LoadMainAssetAtPath(assetPath) != null || File.Exists(Path.GetFullPath(assetPath));
+            if (occupied && !overwrite)
+            {
+                throw new InvalidOperationException(
+                    $"Asset path '{assetPath}' is already occupied by an existing asset. Refusing to overwrite (pass overwrite: true or move/rename the existing asset).");
+            }
+            if (occupied && overwrite)
+            {
+                AssetDatabase.DeleteAsset(assetPath);
+            }
+
             var monoScript = AssetDatabase.LoadAssetAtPath<MonoScript>(scriptPath);
             var programAsset = ScriptableObject.CreateInstance(ProgramAssetType);
             var srcField = ProgramAssetType.GetField("sourceCsScript", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
             srcField.SetValue(programAsset, monoScript);
 
-            string assetPath = Path.ChangeExtension(scriptPath, ".asset");
             AssetDatabase.CreateAsset(programAsset, assetPath);
             AssetDatabase.Refresh();
 

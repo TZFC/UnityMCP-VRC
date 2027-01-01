@@ -6,6 +6,7 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using System.Linq.Expressions;
 using System.Reflection;
 using System.Threading.Tasks;
 using Newtonsoft.Json;
@@ -172,19 +173,31 @@ namespace UnityMCP.VRChatUtils
         public static Component FindAvatarDescriptorOrNull(GameObject root)
         {
             if (root == null) return null;
+            var found = new List<Component>();
             Type descType = DescriptorType;
             if (descType != null)
             {
-                Component c = root.GetComponentInChildren(descType, true);
-                if (c != null) return c;
+                foreach (Component c in root.GetComponentsInChildren(descType, true))
+                {
+                    if (c != null) found.Add(c);
+                }
             }
             Type legacyType = LegacyDescriptorType;
             if (legacyType != null)
             {
-                Component c = root.GetComponentInChildren(legacyType, true);
-                if (c != null) return c;
+                foreach (Component c in root.GetComponentsInChildren(legacyType, true))
+                {
+                    if (c != null && !found.Contains(c)) found.Add(c);
+                }
             }
-            return null;
+            if (found.Count == 0) return null;
+            if (found.Count > 1)
+            {
+                var candidates = found.Select(c => $"'{VrcSerializedHelper.GetGameObjectPath(c.gameObject)}' (#{c.gameObject.GetInstanceID()})");
+                throw new InvalidOperationException(
+                    $"Multiple avatar descriptors ({found.Count}) found under '{root.name}'. Target a specific avatar directly. Candidates: {string.Join(", ", candidates)}.");
+            }
+            return found[0];
         }
 
         public static Component FindAvatarDescriptor(GameObject root)
@@ -251,17 +264,35 @@ namespace UnityMCP.VRChatUtils
                 GameObject avatarRoot = descriptor.gameObject;
                 var descSo = new SerializedObject(descriptor);
 
+                string inspectionMode = context.IsPrefabAsset
+                    ? "PrefabAsset"
+                    : (EditorApplication.isPlaying ? "PlayMode" : "EditMode");
+                string inspectionNote = inspectionMode == "PlayMode"
+                    ? "Inspects live Play-mode scene state."
+                    : (inspectionMode == "PrefabAsset"
+                        ? "Inspects Prefab asset state prior to NDMF, Modular Avatar, VRCFury, and Avatar Optimizer build passes."
+                        : "Inspects Edit-mode scene state prior to NDMF, Modular Avatar, VRCFury, and Avatar Optimizer build passes.");
+
+                SerializedProperty customExprProp = VrcSerializedHelper.TryFindTopLevelProperty(descSo, "customExpressions");
+                bool customExpressions = customExprProp == null || customExprProp.boolValue;
+
                 var result = new Dictionary<string, object>
                 {
                     { "name", avatarRoot.name },
                     { "path", context.IsPrefabAsset ? context.PrefabPath : VrcSerializedHelper.GetGameObjectPath(avatarRoot) },
-                    { "instanceId", avatarRoot.GetInstanceID() },
+                    { "instanceId", context.IsPrefabAsset ? (object)null : avatarRoot.GetInstanceID() },
                     { "isPrefabAsset", context.IsPrefabAsset },
                     { "descriptorType", descriptor.GetType().FullName },
-                    { "inspectionMode", "EditMode" },
-                    { "inspectionNote", "Inspects Edit-mode scene/prefab state prior to NDMF, Modular Avatar, VRCFury, and Avatar Optimizer build passes." },
+                    { "customExpressions", customExpressions },
+                    { "inspectionMode", inspectionMode },
+                    { "inspectionNote", inspectionNote },
                     { "installedPackages", GetInstalledPackages() }
                 };
+                if (context.IsPrefabAsset)
+                {
+                    result["prefabAssetPath"] = context.PrefabPath;
+                    result["relativeChildPath"] = VrcSerializedHelper.GetRelativePath(context.Root, avatarRoot);
+                }
 
                 // Blueprint ID
                 Type pipelineType = PipelineManagerType;
@@ -294,9 +325,15 @@ namespace UnityMCP.VRChatUtils
                 {
                     SerializedProperty menuProp = VrcSerializedHelper.TryFindTopLevelProperty(descSo, "expressionsMenu");
                     UnityEngine.Object menuAsset = menuProp != null ? menuProp.objectReferenceValue : null;
-                    result["expressionsMenu"] = menuAsset != null
+                    Dictionary<string, object> menuReport = menuAsset != null
                         ? DumpMenuAsset(menuAsset, true, Math.Max(0, menuDepth), new HashSet<UnityEngine.Object>())
                         : new Dictionary<string, object> { { "assigned", false } };
+                    if (!customExpressions)
+                    {
+                        menuReport["inactiveBecauseCustomExpressionsDisabled"] = true;
+                        menuReport["warning"] = "VRCAvatarDescriptor.customExpressions is false; this Expressions Menu is ignored until customExpressions is enabled.";
+                    }
+                    result["expressionsMenu"] = menuReport;
                 }
 
                 // Expression Parameters + 256-bit synced budget
@@ -304,9 +341,15 @@ namespace UnityMCP.VRChatUtils
                 {
                     SerializedProperty paramsProp = VrcSerializedHelper.TryFindTopLevelProperty(descSo, "expressionParameters");
                     UnityEngine.Object paramsAsset = paramsProp != null ? paramsProp.objectReferenceValue : null;
-                    result["expressionParameters"] = paramsAsset != null
+                    Dictionary<string, object> paramsReport = paramsAsset != null
                         ? DumpParametersAsset(paramsAsset)
                         : new Dictionary<string, object> { { "assigned", false }, { "syncedBitsUsed", 0 }, { "maxSyncedBits", MaxSyncedParameterBits } };
+                    if (!customExpressions)
+                    {
+                        paramsReport["inactiveBecauseCustomExpressionsDisabled"] = true;
+                        paramsReport["warning"] = "VRCAvatarDescriptor.customExpressions is false; these Expression Parameters are ignored until customExpressions is enabled.";
+                    }
+                    result["expressionParameters"] = paramsReport;
                 }
 
                 // Performance stats (SDK preferred, accurate PC + Android fallback)
@@ -325,9 +368,22 @@ namespace UnityMCP.VRChatUtils
                 }
 
                 // Plugins (Modular Avatar, VRCFury, PhysBones, Contacts, AAO)
+                bool vrcFuryPresent = false;
                 if (includePlugins)
                 {
-                    result["plugins"] = CollectPluginsSummary(avatarRoot);
+                    var pluginsSummary = CollectPluginsSummary(avatarRoot);
+                    result["plugins"] = pluginsSummary;
+                    if (pluginsSummary.TryGetValue("vrcFury", out object vfObj) &&
+                        vfObj is Dictionary<string, object> vfDict &&
+                        vfDict.TryGetValue("present", out object pObj) &&
+                        pObj is bool pb)
+                    {
+                        vrcFuryPresent = pb;
+                    }
+                }
+                else
+                {
+                    vrcFuryPresent = HasNonEditorOnlyVrcFury(avatarRoot);
                 }
 
                 // Cross-source deduplicated synced parameter budget summary
@@ -335,16 +391,37 @@ namespace UnityMCP.VRChatUtils
                 {
                     SerializedProperty paramsProp = VrcSerializedHelper.TryFindTopLevelProperty(descSo, "expressionParameters");
                     UnityEngine.Object paramsAsset = paramsProp != null ? paramsProp.objectReferenceValue : null;
-                    result["syncedParameterBudgetSummary"] = BuildCombinedSyncedBudget(avatarRoot, paramsAsset);
+                    result["syncedParameterBudgetSummary"] = BuildCombinedSyncedBudget(avatarRoot, paramsAsset, vrcFuryPresent);
                 }
 
                 return result;
             }
         }
 
-        private static Dictionary<string, object> BuildCombinedSyncedBudget(GameObject avatarRoot, UnityEngine.Object paramsAsset)
+        private static bool HasNonEditorOnlyVrcFury(GameObject avatarRoot)
+        {
+            if (avatarRoot == null) return false;
+            foreach (Component comp in avatarRoot.GetComponentsInChildren<Component>(true))
+            {
+                if (comp == null) continue;
+                string fullName = comp.GetType().FullName ?? comp.GetType().Name;
+                if (fullName.IndexOf("VF.", StringComparison.Ordinal) == 0 ||
+                    fullName.IndexOf("VRCFury", StringComparison.OrdinalIgnoreCase) >= 0)
+                {
+                    if (!VrcSerializedHelper.IsEditorOnlyInHierarchy(comp.transform, avatarRoot.transform))
+                        return true;
+                }
+            }
+            return false;
+        }
+
+        private static Dictionary<string, object> BuildCombinedSyncedBudget(
+            GameObject avatarRoot,
+            UnityEngine.Object paramsAsset,
+            bool vrcFuryPresent)
         {
             int baseBits = 0;
+            int baseParamCount = 0;
             var manualCombined = new Dictionary<string, int>(StringComparer.Ordinal);
 
             if (paramsAsset != null)
@@ -353,6 +430,7 @@ namespace UnityMCP.VRChatUtils
                 SerializedProperty parameters = VrcSerializedHelper.TryFindTopLevelProperty(so, "parameters");
                 if (parameters != null && parameters.isArray)
                 {
+                    baseParamCount = parameters.arraySize;
                     for (int i = 0; i < parameters.arraySize; i++)
                     {
                         SerializedProperty elem = parameters.GetArrayElementAtIndex(i);
@@ -360,7 +438,8 @@ namespace UnityMCP.VRChatUtils
                         string vType = VrcSerializedHelper.GetEnumName(VrcSerializedHelper.TryFindRelativeProperty(elem, "valueType"));
                         SerializedProperty syncedProp = VrcSerializedHelper.TryFindRelativeProperty(elem, "networkSynced");
                         bool synced = syncedProp == null || syncedProp.boolValue;
-                        int bits = BitCostForType(vType, synced);
+                        int bitWidth = VrcSerializedHelper.TryFindRelativeProperty(elem, "bitWidth")?.intValue ?? 0;
+                        int bits = BitCostForType(vType, synced, bitWidth);
                         baseBits += bits;
                         if (bits > 0 && !string.IsNullOrEmpty(pName))
                         {
@@ -370,6 +449,15 @@ namespace UnityMCP.VRChatUtils
                 }
             }
 
+            var descriptorBudget = new Dictionary<string, object>
+            {
+                { "parameterCount", baseParamCount },
+                { "syncedBitsUsed", baseBits },
+                { "maxSyncedBits", MaxSyncedParameterBits },
+                { "remainingBits", MaxSyncedParameterBits - baseBits },
+                { "exceedsLimit", baseBits > MaxSyncedParameterBits }
+            };
+
             Dictionary<string, int> maBitsByKey = ModularAvatarHelper.CollectSyncedParameterBits(avatarRoot);
             int maParametersDirectBits = 0;
             foreach (KeyValuePair<string, int> kv in maBitsByKey)
@@ -378,11 +466,30 @@ namespace UnityMCP.VRChatUtils
                 manualCombined[kv.Key] = manualCombined.TryGetValue(kv.Key, out int existing) ? Math.Max(existing, kv.Value) : kv.Value;
             }
 
-            // Ground truth: query NDMF ParameterInfo.ForUI.GetParametersForObject(avatarRoot, null) via reflection
-            // so ModularAvatarMenuItem auto-params, custom bit widths, and 3rd-party NDMF providers (e.g. PPPen)
-            // match Modular Avatar's "MA Information" window exactly.
-            Dictionary<string, object> ndmfResult = TryQueryNdmfSyncedBudget(avatarRoot, baseBits, maParametersDirectBits);
-            if (ndmfResult != null) return ndmfResult;
+            // Query NDMF ParameterInfo.ForUI.GetParametersForObject(avatarRoot, conflictHandler) via reflection.
+            // Note: NDMF previews NDMF-registered providers only; VRCFury and other non-NDMF generators are excluded.
+            Dictionary<string, object> ndmfPreview = TryQueryNdmfSyncedBudget(avatarRoot, vrcFuryPresent);
+            if (ndmfPreview != null)
+            {
+                int ndmfBits = Convert.ToInt32(ndmfPreview["syncedBitsUsed"]);
+                return new Dictionary<string, object>
+                {
+                    { "source", vrcFuryPresent ? "NDMF_partial_excludes_VRCFury" : "NDMF" },
+                    { "descriptor", descriptorBudget },
+                    { "ndmfPreview", ndmfPreview },
+                    { "vrcFuryPresent", vrcFuryPresent },
+                    { "finalBuiltCostKnown", !vrcFuryPresent },
+                    { "baseSyncedBits", baseBits },
+                    { "maSyncedBitsDeduped", maParametersDirectBits },
+                    { "combinedUniqueSyncedBits", ndmfBits },
+                    { "maxSyncedBits", MaxSyncedParameterBits },
+                    { "remainingBits", MaxSyncedParameterBits - ndmfBits },
+                    { "exceedsLimit", ndmfBits > MaxSyncedParameterBits },
+                    { "note", vrcFuryPresent
+                        ? "ndmfPreview comes from nadena.dev.ndmf.ParameterInfo.ForUI and excludes VRCFury/non-NDMF generators. Final built synced bit cost is unknown without running a processed build."
+                        : "ndmfPreview comes from nadena.dev.ndmf.ParameterInfo.ForUI (matches MA Information window, incl. ModularAvatarMenuItem auto-params and registered NDMF providers)." }
+                };
+            }
 
             int totalUniqueBits = 0;
             foreach (int b in manualCombined.Values) totalUniqueBits += b;
@@ -390,17 +497,49 @@ namespace UnityMCP.VRChatUtils
             return new Dictionary<string, object>
             {
                 { "source", "estimate" },
+                { "descriptor", descriptorBudget },
+                { "ndmfPreview", null },
+                { "vrcFuryPresent", vrcFuryPresent },
+                { "finalBuiltCostKnown", false },
                 { "baseSyncedBits", baseBits },
                 { "maSyncedBitsDeduped", maParametersDirectBits },
                 { "combinedUniqueSyncedBits", totalUniqueBits },
                 { "maxSyncedBits", MaxSyncedParameterBits },
                 { "remainingBits", MaxSyncedParameterBits - totalUniqueBits },
                 { "exceedsLimit", totalUniqueBits > MaxSyncedParameterBits },
-                { "note", "Fallback estimate (NDMF ParameterInfo not installed). Deduplicates non-internal names across VRCExpressionParameters and ModularAvatarParameters; does not include ModularAvatarMenuItem auto-params, VRCFury generated params, or custom bit widths." }
+                { "note", "Fallback estimate (NDMF ParameterInfo not installed). Honors numeric bitWidth (2-8) and ancestor ModularAvatarParameters remaps/prefixes, deduplicating non-internal names across VRCExpressionParameters and ModularAvatarParameters; excludes ModularAvatarMenuItem auto-params and VRCFury/non-NDMF generated params." }
             };
         }
 
-        private static Dictionary<string, object> TryQueryNdmfSyncedBudget(GameObject avatarRoot, int baseBits, int maParametersDirectBits)
+        private static void RecordNdmfConflict(
+            List<Dictionary<string, object>> conflicts,
+            object conflictType,
+            object p1,
+            object p2)
+        {
+            if (conflicts == null) return;
+            try
+            {
+                string name = p1?.GetType().GetProperty("EffectiveName")?.GetValue(p1)?.ToString()
+                              ?? p2?.GetType().GetProperty("EffectiveName")?.GetValue(p2)?.ToString();
+                object plugin1 = p1?.GetType().GetProperty("Plugin")?.GetValue(p1);
+                object plugin2 = p2?.GetType().GetProperty("Plugin")?.GetValue(p2);
+                conflicts.Add(new Dictionary<string, object>
+                {
+                    { "conflictType", conflictType?.ToString() ?? "Unknown" },
+                    { "parameterName", name },
+                    { "plugin1", plugin1?.GetType().GetProperty("DisplayName")?.GetValue(plugin1)?.ToString() ?? "Unknown" },
+                    { "plugin2", plugin2?.GetType().GetProperty("DisplayName")?.GetValue(plugin2)?.ToString() ?? "Unknown" },
+                    { "source1", p1?.GetType().GetProperty("Source")?.GetValue(p1)?.GetType().Name ?? "Unknown" },
+                    { "source2", p2?.GetType().GetProperty("Source")?.GetValue(p2)?.GetType().Name ?? "Unknown" },
+                    { "bitWidth1", p1?.GetType().GetProperty("NumericBitWidth")?.GetValue(p1) },
+                    { "bitWidth2", p2?.GetType().GetProperty("NumericBitWidth")?.GetValue(p2) }
+                });
+            }
+            catch { }
+        }
+
+        private static Dictionary<string, object> TryQueryNdmfSyncedBudget(GameObject avatarRoot, bool vrcFuryPresent)
         {
             try
             {
@@ -414,7 +553,40 @@ namespace UnityMCP.VRChatUtils
                     .FirstOrDefault(m => m.Name == "GetParametersForObject" && m.GetParameters().Length == 2);
                 if (getParams == null) return null;
 
-                var paramList = getParams.Invoke(forUI, new object[] { avatarRoot, null }) as System.Collections.IEnumerable;
+                var conflicts = new List<Dictionary<string, object>>();
+                object conflictHandlerDelegate = null;
+                string conflictHandlerError = null;
+                try
+                {
+                    Type handlerType = getParams.GetParameters()[1].ParameterType;
+                    MethodInfo invokeInfo = handlerType.GetMethod("Invoke");
+                    if (invokeInfo != null)
+                    {
+                        ParameterInfo[] hParams = invokeInfo.GetParameters();
+                        if (hParams.Length == 3)
+                        {
+                            MethodInfo recordMethod = typeof(VrcAvatarHelper).GetMethod(
+                                nameof(RecordNdmfConflict),
+                                BindingFlags.NonPublic | BindingFlags.Static);
+                            ParameterExpression pType = Expression.Parameter(hParams[0].ParameterType, "type");
+                            ParameterExpression p1 = Expression.Parameter(hParams[1].ParameterType, "p1");
+                            ParameterExpression p2 = Expression.Parameter(hParams[2].ParameterType, "p2");
+                            MethodCallExpression call = Expression.Call(
+                                recordMethod,
+                                Expression.Constant(conflicts),
+                                Expression.Convert(pType, typeof(object)),
+                                Expression.Convert(p1, typeof(object)),
+                                Expression.Convert(p2, typeof(object)));
+                            conflictHandlerDelegate = Expression.Lambda(handlerType, call, pType, p1, p2).Compile();
+                        }
+                    }
+                }
+                catch (Exception ex)
+                {
+                    conflictHandlerError = ex.Message;
+                }
+
+                var paramList = getParams.Invoke(forUI, new object[] { avatarRoot, conflictHandlerDelegate }) as System.Collections.IEnumerable;
                 if (paramList == null) return null;
 
                 int totalBits = 0;
@@ -444,12 +616,9 @@ namespace UnityMCP.VRChatUtils
                     bitsBySourceType[sourceType] = (bitsBySourceType.TryGetValue(sourceType, out int sb) ? sb : 0) + bits;
                 }
 
-                return new Dictionary<string, object>
+                var preview = new Dictionary<string, object>
                 {
-                    { "source", "NDMF" },
-                    { "baseSyncedBits", baseBits },
-                    { "maSyncedBitsDeduped", maParametersDirectBits },
-                    { "combinedUniqueSyncedBits", totalBits },
+                    { "syncedBitsUsed", totalBits },
                     { "totalProvidedParams", totalParams },
                     { "syncedProvidedParams", syncedParams },
                     { "maxSyncedBits", MaxSyncedParameterBits },
@@ -457,8 +626,16 @@ namespace UnityMCP.VRChatUtils
                     { "exceedsLimit", totalBits > MaxSyncedParameterBits },
                     { "bitsByPlugin", bitsByPlugin },
                     { "bitsBySourceType", bitsBySourceType },
-                    { "note", "Exact ground truth from nadena.dev.ndmf.ParameterInfo.ForUI (matches MA Information window, incl. ModularAvatarMenuItem auto-params and 3rd-party NDMF providers)." }
+                    { "conflictCount", conflicts.Count },
+                    { "conflicts", conflicts },
+                    { "excludesNonNdmfGenerators", true },
+                    { "vrcFuryExcluded", vrcFuryPresent }
                 };
+                if (!string.IsNullOrEmpty(conflictHandlerError))
+                {
+                    preview["conflictHandlerError"] = conflictHandlerError;
+                }
+                return preview;
             }
             catch
             {
@@ -533,8 +710,7 @@ namespace UnityMCP.VRChatUtils
             }
 
             bool hasMixedWithin = mixed.Count > 0;
-            bool hasCrossLayerMismatch = hasMixedWithin ||
-                                         (wdOn.Count > 0 && (wdOff.Count > 0 || runtimeDefaultLayers.Count > 0));
+            bool hasCrossLayerMismatch = wdOn.Count > 0 && (wdOff.Count > 0 || runtimeDefaultLayers.Count > 0);
             var warnings = new List<string>();
 
             if (!customizeAnimationLayers)
@@ -607,7 +783,31 @@ namespace UnityMCP.VRChatUtils
                     entry["controllerName"] = rac.name;
                     entry["controllerPath"] = AssetDatabase.GetAssetPath(rac);
 
-                    if (rac is AnimatorController ac)
+                    RuntimeAnimatorController resolved = rac;
+                    if (rac is AnimatorOverrideController)
+                    {
+                        entry["isOverrideController"] = true;
+                        entry["overrideControllerName"] = rac.name;
+                        entry["overrideControllerPath"] = AssetDatabase.GetAssetPath(rac);
+                        var seen = new HashSet<RuntimeAnimatorController> { rac };
+                        while (resolved is AnimatorOverrideController aoc)
+                        {
+                            RuntimeAnimatorController baseCtrl = aoc.runtimeAnimatorController;
+                            if (baseCtrl == null || !seen.Add(baseCtrl))
+                            {
+                                resolved = null;
+                                break;
+                            }
+                            resolved = baseCtrl;
+                        }
+                        if (resolved != null)
+                        {
+                            entry["baseControllerName"] = resolved.name;
+                            entry["baseControllerPath"] = AssetDatabase.GetAssetPath(resolved);
+                        }
+                    }
+
+                    if (resolved is AnimatorController ac)
                     {
                         entry["layerCount"] = ac.layers.Length;
                         int wdOn = 0, wdOff = 0, stateCount = 0;
@@ -621,6 +821,10 @@ namespace UnityMCP.VRChatUtils
                         entry["wdConsistency"] = stateCount == 0
                             ? "Empty"
                             : (wdOn > 0 && wdOff > 0 ? "Mixed" : (wdOn > 0 ? "AllOn" : "AllOff"));
+                    }
+                    else
+                    {
+                        entry["wdConsistency"] = "Unknown";
                     }
                 }
                 else
@@ -657,12 +861,17 @@ namespace UnityMCP.VRChatUtils
 
         public static Dictionary<string, object> GetPerformanceStats(GameObject avatarRoot, Component descriptor)
         {
+            string sdkFallbackReason = null;
             // Try official VRChat SDK calculation first
             try
             {
                 Type perfType = AvatarPerformanceType;
                 Type statsType = AvatarPerformanceStatsType;
-                if (perfType != null && statsType != null)
+                if (perfType == null || statsType == null)
+                {
+                    sdkFallbackReason = "VRChat SDK AvatarPerformance or AvatarPerformanceStats type not found.";
+                }
+                else
                 {
                     object sdkStats = TryInvokeSdkPerformanceStats(perfType, statsType, avatarRoot, descriptor);
                     if (sdkStats != null)
@@ -673,16 +882,21 @@ namespace UnityMCP.VRChatUtils
                             { "stats", ExtractSimpleFields(sdkStats) }
                         };
                     }
+                    sdkFallbackReason = "No supported CalculatePerformanceStats overload matched on VRChat SDK AvatarPerformance.";
                 }
             }
-            catch { }
+            catch (Exception ex)
+            {
+                sdkFallbackReason = $"SDK AvatarPerformance invocation failed: {ex.GetType().Name}: {ex.Message}";
+            }
 
             // Fallback estimate with accurate separate PC & Android/Quest thresholds
             Dictionary<string, object> estimate = EstimatePerformanceStats(avatarRoot);
             return new Dictionary<string, object>
             {
                 { "source", "estimate" },
-                { "note", "Fallback estimate using official VRChat PC and Android/Quest rank thresholds (SDK AvatarPerformance API unavailable via reflection)." },
+                { "sdkFallbackReason", sdkFallbackReason },
+                { "note", "Partial fallback estimate covering triangles, bones, material slots, and PhysBones only (excludes bounds, lights, particles, contacts, audio sources, and cloth). Official VRChat PC and Android/Quest rank thresholds applied to those 4 metrics." },
                 { "stats", estimate },
                 { "pcRating", EstimatePcRating(estimate) },
                 { "androidRating", EstimateAndroidRating(estimate) }
@@ -876,7 +1090,8 @@ namespace UnityMCP.VRChatUtils
                 { "bones", boneR },
                 { "materials", matR },
                 { "physBones", pbR },
-                { "overall", WorstRank(triR, boneR, matR, pbR) }
+                { "overall", WorstRank(triR, boneR, matR, pbR) },
+                { "overallScope", "partialFallbackEstimate (triangles, bones, materials, physBones only)" }
             };
         }
 
@@ -898,7 +1113,8 @@ namespace UnityMCP.VRChatUtils
                 { "bones", boneR },
                 { "materials", matR },
                 { "physBones", pbR },
-                { "overall", WorstRank(triR, boneR, matR, pbR) }
+                { "overall", WorstRank(triR, boneR, matR, pbR) },
+                { "overallScope", "partialFallbackEstimate (triangles, bones, materials, physBones only)" }
             };
         }
 
@@ -1144,7 +1360,7 @@ namespace UnityMCP.VRChatUtils
                 { "totalAssetFileBytes", totalFile },
                 { "maxTextureWidth", maxW },
                 { "maxTextureHeight", maxH },
-                { "dormantNote", "totalEstimatedMemoryMB includes all assigned Texture2D/Cubemap/RenderTexture slots (matching Unity bundle/SDK memory accounting). activeNonDormantMemoryMB excludes static disabled lilToon module slots, which may still be toggled on by AnimationClips at runtime." },
+                { "dormantNote", "Renderer-material VRAM estimate (excludes non-renderer or animation-only textures not currently assigned to renderer material slots). totalEstimatedMemoryMB sums assigned Texture2D/Cubemap/RenderTexture/CustomRenderTexture slots; activeNonDormantMemoryMB excludes static disabled lilToon module slots, which may still be toggled on by AnimationClips at runtime." },
                 { "textures", list }
             };
         }
@@ -1356,8 +1572,49 @@ namespace UnityMCP.VRChatUtils
                 }
             }
             catch { }
-            long faces = tex is Cubemap ? 6 : 1;
-            return (long)tex.width * tex.height * 4 * faces;
+
+            // Format/mipmap/slice-aware fallback estimate when TextureUtil is unavailable.
+            double bpp = EstimateBitsPerPixel(tex);
+            long pixels = (long)Math.Max(1, tex.width) * Math.Max(1, tex.height);
+            long layers = 1;
+            if (tex is Cubemap) layers = 6;
+            else if (tex is Texture2DArray arr) layers = Math.Max(1, arr.depth);
+            else if (tex is Texture3D t3d) layers = Math.Max(1, t3d.depth);
+            else if (tex is CubemapArray cma) layers = Math.Max(1, cma.cubemapCount) * 6L;
+            else if (tex is RenderTexture rt && rt.dimension == UnityEngine.Rendering.TextureDimension.Cube) layers = 6;
+            else if (tex is RenderTexture rt2 && rt2.volumeDepth > 1) layers = rt2.volumeDepth;
+
+            double mipFactor = tex.mipmapCount > 1 ? (4.0 / 3.0) : 1.0;
+            return (long)Math.Ceiling((pixels * bpp / 8.0) * layers * mipFactor);
+        }
+
+        private static double EstimateBitsPerPixel(Texture tex)
+        {
+            string fmt = tex is Texture2D t2d
+                ? t2d.format.ToString()
+                : (tex is Cubemap cm ? cm.format.ToString() : tex.graphicsFormat.ToString());
+            if (string.IsNullOrEmpty(fmt)) return 32.0;
+
+            string u = fmt.ToUpperInvariant();
+            if (u.Contains("DXT1") || u.Contains("BC1") || u.Contains("ETC_RGB") || u.Contains("ETC2_RGB")) return 4.0;
+            if (u.Contains("BC4")) return 4.0;
+            if (u.Contains("DXT5") || u.Contains("BC3") || u.Contains("BC5") || u.Contains("BC6") || u.Contains("BC7") || u.Contains("ETC2_RGBA") || u.Contains("EAC_R")) return 8.0;
+            if (u.Contains("ASTC"))
+            {
+                if (u.Contains("4X4")) return 8.0;
+                if (u.Contains("5X5")) return 5.12;
+                if (u.Contains("6X6")) return 3.56;
+                if (u.Contains("8X8")) return 2.0;
+                if (u.Contains("10X10")) return 1.28;
+                if (u.Contains("12X12")) return 0.89;
+                return 4.0;
+            }
+            if (u.Contains("RGBAFLOAT") || u.Contains("R32G32B32A32")) return 128.0;
+            if (u.Contains("RGBAHALF") || u.Contains("R16G16B16A16")) return 64.0;
+            if (u.Contains("RGB24") || u.Contains("R8G8B8_")) return 24.0;
+            if (u.Contains("RG16") || u.Contains("R8G8_")) return 16.0;
+            if (u.Contains("R8") || u.Contains("ALPHA8")) return 8.0;
+            return 32.0;
         }
 
         // ==================================================================
@@ -1443,20 +1700,45 @@ namespace UnityMCP.VRChatUtils
             }
             else
             {
-                var displayed = new List<GameObject>();
+                // Enumerate actual VRCAvatarDescriptor (and legacy descriptor) components rather than scene roots
+                // so multiple avatars nested under a container GameObject are never missed or conflated.
+                var activeDescriptors = new List<GameObject>();
+                var seen = new HashSet<GameObject>();
+                Type descType = DescriptorType;
+                Type legacyType = LegacyDescriptorType;
+
                 foreach (GameObject root in scene.GetRootGameObjects())
                 {
-                    if (FindAvatarDescriptorOrNull(root) == null) continue;
-                    if (root.activeSelf) displayed.Add(root);
-                    else ignoredBackups.Add(VrcSerializedHelper.GetGameObjectPath(root));
+                    if (root == null) continue;
+                    if (descType != null)
+                    {
+                        foreach (Component c in root.GetComponentsInChildren(descType, true))
+                        {
+                            if (c == null || !seen.Add(c.gameObject)) continue;
+                            if (c.gameObject.activeInHierarchy) activeDescriptors.Add(c.gameObject);
+                            else ignoredBackups.Add(VrcSerializedHelper.GetGameObjectPath(c.gameObject));
+                        }
+                    }
+                    if (legacyType != null)
+                    {
+                        foreach (Component c in root.GetComponentsInChildren(legacyType, true))
+                        {
+                            if (c == null || !seen.Add(c.gameObject)) continue;
+                            if (c.gameObject.activeInHierarchy) activeDescriptors.Add(c.gameObject);
+                            else ignoredBackups.Add(VrcSerializedHelper.GetGameObjectPath(c.gameObject));
+                        }
+                    }
                 }
 
-                if (displayed.Count == 0)
-                    throw new InvalidOperationException("No active avatar found in the scene to back up.");
-                if (displayed.Count > 1)
-                    throw new InvalidOperationException($"Multiple active avatars found ({displayed.Count}): {string.Join(", ", displayed.Select(g => g.name))}. Pass 'target' explicitly.");
+                if (activeDescriptors.Count == 0)
+                    throw new InvalidOperationException("No active VRCAvatarDescriptor found in the scene to back up.");
+                if (activeDescriptors.Count > 1)
+                {
+                    var list = activeDescriptors.Select(g => $"'{VrcSerializedHelper.GetGameObjectPath(g)}' (#{g.GetInstanceID()})");
+                    throw new InvalidOperationException($"Multiple active avatars found ({activeDescriptors.Count}): {string.Join(", ", list)}. Pass 'target' explicitly.");
+                }
 
-                sourceRoot = displayed[0];
+                sourceRoot = activeDescriptors[0];
             }
 
             string timestamp = DateTime.Now.ToString("yyyyMMddHHmmss");
@@ -1472,8 +1754,12 @@ namespace UnityMCP.VRChatUtils
                 { "source", VrcSerializedHelper.GetGameObjectPath(sourceRoot) },
                 { "backup", VrcSerializedHelper.GetGameObjectPath(backup) },
                 { "backupInstanceId", backup.GetInstanceID() },
+                { "backupKind", "hierarchySnapshot" },
+                { "sceneDirty", true },
+                { "assetSaved", false },
                 { "timestamp", timestamp },
-                { "ignoredHiddenBackups", ignoredBackups }
+                { "ignoredHiddenBackups", ignoredBackups },
+                { "warning", "Hierarchy snapshot only: external assets (expressions menus, expression parameters, animator controllers, materials, meshes) remain shared with the original avatar." }
             };
         }
 
@@ -1487,15 +1773,23 @@ namespace UnityMCP.VRChatUtils
             return FindAssetsByTypeName("VRCExpressionsMenu", search, limit);
         }
 
-        public static Dictionary<string, object> CreateMenu(string path, string name = null)
+        public static Dictionary<string, object> CreateMenu(string path, string name = null, bool overwrite = false)
         {
             if (MenuType == null) throw new InvalidOperationException("VRChat SDK3 (VRCExpressionsMenu) not installed.");
             string fullPath = BuildAssetPath(path, name, "Menu");
+            EnsureAssetPathWritable(fullPath, overwrite);
             ScriptableObject menu = CreateSdkAsset("VRCExpressionsMenu", MenuType);
             menu.name = Path.GetFileNameWithoutExtension(fullPath);
             AssetDatabase.CreateAsset(menu, fullPath);
             AssetDatabase.SaveAssets();
-            return new Dictionary<string, object> { { "path", fullPath }, { "name", menu.name } };
+            return new Dictionary<string, object>
+            {
+                { "path", fullPath },
+                { "name", menu.name },
+                { "applied", true },
+                { "assetSaved", true },
+                { "sceneDirty", false }
+            };
         }
 
         public static Dictionary<string, object> CopyMenu(string sourcePath, string targetPath)
@@ -1554,7 +1848,8 @@ namespace UnityMCP.VRChatUtils
         public static Dictionary<string, object> BindMenuAndParameters(
             string avatarTarget,
             string menuPath = null,
-            string parametersPath = null)
+            string parametersPath = null,
+            bool enableCustomExpressions = true)
         {
             if (string.IsNullOrEmpty(menuPath) && string.IsNullOrEmpty(parametersPath))
                 throw new ArgumentException("Provide menuPath and/or parametersPath.");
@@ -1579,12 +1874,29 @@ namespace UnityMCP.VRChatUtils
                     prop.objectReferenceValue = LoadParametersAsset(parametersPath);
                     result["parametersPath"] = parametersPath;
                 }
+                if (enableCustomExpressions)
+                {
+                    SerializedProperty customExprProp = VrcSerializedHelper.TryFindTopLevelProperty(so, "customExpressions");
+                    if (customExprProp != null)
+                    {
+                        customExprProp.boolValue = true;
+                        result["customExpressions"] = true;
+                    }
+                }
+                else
+                {
+                    SerializedProperty customExprProp = VrcSerializedHelper.TryFindTopLevelProperty(so, "customExpressions");
+                    if (customExprProp != null)
+                    {
+                        result["customExpressions"] = customExprProp.boolValue;
+                    }
+                }
 
                 so.ApplyModifiedProperties();
                 EditorUtility.SetDirty(descriptor);
                 context.MarkDirty();
                 context.SaveIfNeeded();
-                result["saved"] = true;
+                context.ApplyReceiptFields(result, descriptor.gameObject);
                 return result;
             }
         }
@@ -1775,15 +2087,23 @@ namespace UnityMCP.VRChatUtils
             return FindAssetsByTypeName("VRCExpressionParameters", search, limit);
         }
 
-        public static Dictionary<string, object> CreateParameters(string path, string name = null)
+        public static Dictionary<string, object> CreateParameters(string path, string name = null, bool overwrite = false)
         {
             if (ParametersType == null) throw new InvalidOperationException("VRChat SDK3 (VRCExpressionParameters) not installed.");
             string fullPath = BuildAssetPath(path, name, "Parameters");
+            EnsureAssetPathWritable(fullPath, overwrite);
             ScriptableObject asset = CreateSdkAsset("VRCExpressionParameters", ParametersType);
             asset.name = Path.GetFileNameWithoutExtension(fullPath);
             AssetDatabase.CreateAsset(asset, fullPath);
             AssetDatabase.SaveAssets();
-            return new Dictionary<string, object> { { "path", fullPath }, { "name", asset.name } };
+            return new Dictionary<string, object>
+            {
+                { "path", fullPath },
+                { "name", asset.name },
+                { "applied", true },
+                { "assetSaved", true },
+                { "sceneDirty", false }
+            };
         }
 
         public static Dictionary<string, object> CopyParameters(string sourcePath, string targetPath)
@@ -1838,14 +2158,14 @@ namespace UnityMCP.VRChatUtils
             return DumpParametersAsset(asset);
         }
 
-        public static int BitCostForType(string valueType, bool networkSynced = true)
+        public static int BitCostForType(string valueType, bool networkSynced = true, int bitWidth = 0)
         {
             if (!networkSynced || string.IsNullOrEmpty(valueType)) return 0;
             switch (valueType.Trim().ToLowerInvariant())
             {
                 case "bool": return 1;
                 case "int":
-                case "float": return 8;
+                case "float": return bitWidth == 0 ? 8 : Mathf.Clamp(bitWidth, 2, 8);
                 default: return 0;
             }
         }
@@ -1878,7 +2198,14 @@ namespace UnityMCP.VRChatUtils
                 bool saved = VrcSerializedHelper.TryFindRelativeProperty(elem, "saved")?.boolValue ?? false;
                 SerializedProperty syncedProp = VrcSerializedHelper.TryFindRelativeProperty(elem, "networkSynced");
                 bool synced = syncedProp == null || syncedProp.boolValue;
-                int bits = BitCostForType(vType, synced);
+                int rawBitWidth = VrcSerializedHelper.TryFindRelativeProperty(elem, "bitWidth")?.intValue ?? 0;
+                int effectiveBitWidth = string.Equals(vType, "Bool", StringComparison.OrdinalIgnoreCase)
+                    ? 1
+                    : (rawBitWidth == 0 ? 8 : Mathf.Clamp(rawBitWidth, 2, 8));
+                bool flippedRep = VrcSerializedHelper.TryFindRelativeProperty(elem, "flippedRepresentation")?.boolValue ?? false;
+                bool useCustomLerp = VrcSerializedHelper.TryFindRelativeProperty(elem, "useCustomLerpDuration")?.boolValue ?? false;
+                float customLerpDuration = VrcSerializedHelper.TryFindRelativeProperty(elem, "customLerpDuration")?.floatValue ?? 0f;
+                int bits = BitCostForType(vType, synced, rawBitWidth);
                 bitsUsed += bits;
 
                 list.Add(new Dictionary<string, object>
@@ -1886,6 +2213,11 @@ namespace UnityMCP.VRChatUtils
                     { "index", i },
                     { "name", pName },
                     { "valueType", vType },
+                    { "bitWidth", rawBitWidth },
+                    { "effectiveBitWidth", effectiveBitWidth },
+                    { "flippedRepresentation", flippedRep },
+                    { "useCustomLerpDuration", useCustomLerp },
+                    { "customLerpDuration", customLerpDuration },
                     { "defaultValue", defVal },
                     { "saved", saved },
                     { "networkSynced", synced },
@@ -1912,6 +2244,18 @@ namespace UnityMCP.VRChatUtils
             if (typeProp != null && typeProp.propertyType == SerializedPropertyType.Enum)
                 VrcSerializedHelper.SetEnumByName(typeProp, "Int");
 
+            SerializedProperty bwProp = VrcSerializedHelper.TryFindRelativeProperty(elem, "bitWidth");
+            if (bwProp != null) bwProp.intValue = 8;
+
+            SerializedProperty flippedProp = VrcSerializedHelper.TryFindRelativeProperty(elem, "flippedRepresentation");
+            if (flippedProp != null) flippedProp.boolValue = false;
+
+            SerializedProperty useLerpProp = VrcSerializedHelper.TryFindRelativeProperty(elem, "useCustomLerpDuration");
+            if (useLerpProp != null) useLerpProp.boolValue = false;
+
+            SerializedProperty lerpProp = VrcSerializedHelper.TryFindRelativeProperty(elem, "customLerpDuration");
+            if (lerpProp != null) lerpProp.floatValue = 0f;
+
             SerializedProperty defProp = VrcSerializedHelper.TryFindRelativeProperty(elem, "defaultValue");
             if (defProp != null) defProp.floatValue = 0f;
 
@@ -1925,6 +2269,7 @@ namespace UnityMCP.VRChatUtils
         private static void ApplyParameterFields(SerializedProperty elem, IDictionary<string, object> param)
         {
             if (param == null) throw new ArgumentNullException(nameof(param));
+            bool bitWidthExplicit = false;
             foreach (KeyValuePair<string, object> kv in param)
             {
                 switch (kv.Key.ToLowerInvariant())
@@ -1936,6 +2281,45 @@ namespace UnityMCP.VRChatUtils
                     case "type":
                         VrcSerializedHelper.SetEnumByName(VrcSerializedHelper.FindRelativeProperty(elem, "valueType"), VrcSerializedHelper.ToText(kv.Value));
                         break;
+                    case "bitwidth":
+                        {
+                            bitWidthExplicit = true;
+                            int bw = (int)VrcSerializedHelper.ToLong(kv.Value);
+                            if (bw != 0 && bw != 1 && (bw < 2 || bw > 8))
+                                throw new ArgumentOutOfRangeException("bitWidth", $"bitWidth must be 0 (default 8), 1 (Bool), or 2..8 (Int/Float); got {bw}.");
+                            SerializedProperty bp = VrcSerializedHelper.TryFindRelativeProperty(elem, "bitWidth");
+                            if (bp == null)
+                                throw new InvalidOperationException("This VRChat SDK version does not expose VRCExpressionParameters.Parameter.bitWidth.");
+                            bp.intValue = bw;
+                            break;
+                        }
+                    case "flippedrepresentation":
+                        {
+                            SerializedProperty fp = VrcSerializedHelper.TryFindRelativeProperty(elem, "flippedRepresentation");
+                            if (fp == null)
+                                throw new InvalidOperationException("This VRChat SDK version does not expose VRCExpressionParameters.Parameter.flippedRepresentation.");
+                            fp.boolValue = VrcSerializedHelper.ToBool(kv.Value);
+                            break;
+                        }
+                    case "usecustomlerpduration":
+                        {
+                            SerializedProperty up = VrcSerializedHelper.TryFindRelativeProperty(elem, "useCustomLerpDuration");
+                            if (up == null)
+                                throw new InvalidOperationException("This VRChat SDK version does not expose VRCExpressionParameters.Parameter.useCustomLerpDuration.");
+                            up.boolValue = VrcSerializedHelper.ToBool(kv.Value);
+                            break;
+                        }
+                    case "customlerpduration":
+                        {
+                            float dur = (float)VrcSerializedHelper.ToDouble(kv.Value);
+                            if (dur < 0f || dur > 300f)
+                                throw new ArgumentOutOfRangeException("customLerpDuration", $"customLerpDuration must be in range 0..300; got {dur}.");
+                            SerializedProperty cp = VrcSerializedHelper.TryFindRelativeProperty(elem, "customLerpDuration");
+                            if (cp == null)
+                                throw new InvalidOperationException("This VRChat SDK version does not expose VRCExpressionParameters.Parameter.customLerpDuration.");
+                            cp.floatValue = dur;
+                            break;
+                        }
                     case "defaultvalue":
                     case "default":
                         VrcSerializedHelper.FindRelativeProperty(elem, "defaultValue").floatValue = (float)VrcSerializedHelper.ToDouble(kv.Value);
@@ -1951,6 +2335,29 @@ namespace UnityMCP.VRChatUtils
                         }
                     default:
                         throw new ArgumentException($"Unknown parameter field '{kv.Key}'.");
+                }
+            }
+
+            // Reconcile/validate bitWidth against final valueType
+            string finalType = VrcSerializedHelper.GetEnumName(VrcSerializedHelper.TryFindRelativeProperty(elem, "valueType"));
+            SerializedProperty finalBwProp = VrcSerializedHelper.TryFindRelativeProperty(elem, "bitWidth");
+            if (finalBwProp != null)
+            {
+                bool isBool = string.Equals(finalType, "Bool", StringComparison.OrdinalIgnoreCase);
+                bool isNumeric = string.Equals(finalType, "Int", StringComparison.OrdinalIgnoreCase) ||
+                                 string.Equals(finalType, "Float", StringComparison.OrdinalIgnoreCase);
+                if (!bitWidthExplicit)
+                {
+                    if (isBool) finalBwProp.intValue = 1;
+                    else if (isNumeric && finalBwProp.intValue == 1) finalBwProp.intValue = 8;
+                }
+                else
+                {
+                    int bw = finalBwProp.intValue;
+                    if (isBool && bw != 0 && bw != 1)
+                        throw new ArgumentOutOfRangeException("bitWidth", $"Bool parameter bitWidth must be 0 or 1; got {bw}.");
+                    if (isNumeric && bw != 0 && (bw < 2 || bw > 8))
+                        throw new ArgumentOutOfRangeException("bitWidth", $"{finalType} parameter bitWidth must be 0 (default 8) or 2..8; got {bw}.");
                 }
             }
         }
@@ -2037,6 +2444,20 @@ namespace UnityMCP.VRChatUtils
             return new Dictionary<string, object> { { "source", sourcePath }, { "target", unique } };
         }
 
+        private static void EnsureAssetPathWritable(string fullPath, bool overwrite)
+        {
+            bool occupied = AssetDatabase.LoadMainAssetAtPath(fullPath) != null || File.Exists(Path.GetFullPath(fullPath));
+            if (occupied && !overwrite)
+            {
+                throw new InvalidOperationException(
+                    $"Asset path '{fullPath}' is already occupied by an existing asset. Refusing to overwrite (pass overwrite: true or choose a new path).");
+            }
+            if (occupied && overwrite)
+            {
+                AssetDatabase.DeleteAsset(fullPath);
+            }
+        }
+
         private static int ResolveArrayIndex(SerializedProperty array, int index, string nameField, string nameValue, string label)
         {
             if (index >= 0)
@@ -2047,13 +2468,20 @@ namespace UnityMCP.VRChatUtils
             }
             if (!string.IsNullOrEmpty(nameValue))
             {
+                var matches = new List<int>();
                 for (int i = 0; i < array.arraySize; i++)
                 {
                     SerializedProperty np = VrcSerializedHelper.TryFindRelativeProperty(array.GetArrayElementAtIndex(i), nameField);
-                    if (np != null && np.stringValue.Equals(nameValue, StringComparison.OrdinalIgnoreCase))
-                        return i;
+                    if (np != null && string.Equals(np.stringValue, nameValue, StringComparison.Ordinal))
+                        matches.Add(i);
                 }
-                throw new InvalidOperationException($"No {label} named '{nameValue}' found.");
+                if (matches.Count == 1) return matches[0];
+                if (matches.Count > 1)
+                {
+                    throw new InvalidOperationException(
+                        $"{label} name '{nameValue}' matched duplicate entries at indices [{string.Join(", ", matches)}]; specify index explicitly.");
+                }
+                throw new InvalidOperationException($"No {label} named '{nameValue}' found (exact case-sensitive match).");
             }
             throw new ArgumentException($"Provide either index or {label} name.");
         }

@@ -37,6 +37,26 @@ namespace UnityMCP.Editor
         // the Editor as unfocused/suspended and fail queued requests fast rather than hanging.
         private const int StallThresholdMs = 6000;
 
+        /// <summary>
+        /// Timeout exception indicating whether the queued main-thread callback had already started running.
+        /// When <see cref="OutcomeUnknown"/> is false, the queued callback was cancelled before execution.
+        /// When true, the callback was already executing when the timeout elapsed; callers should inspect
+        /// editor/scene state before retrying.
+        /// </summary>
+        public sealed class MainThreadTimeoutException : TimeoutException
+        {
+            public bool OutcomeUnknown { get; }
+
+            public MainThreadTimeoutException(string message, bool outcomeUnknown) : base(message)
+            {
+                OutcomeUnknown = outcomeUnknown;
+            }
+        }
+
+        private const int StatePending = 0;
+        private const int StateRunning = 1;
+        private const int StateExpired = 2;
+
         /// <summary>Number of queued main-thread actions waiting to run (for diagnostics).</summary>
         public static int PendingMainThreadActions => mainThreadQueue.Count;
 
@@ -90,12 +110,19 @@ namespace UnityMCP.Editor
         /// </summary>
         public static async Task<T> RunOnMainThread<T>(Func<T> func, int timeoutMs = MainThreadTimeoutMs)
         {
+            int effectiveTimeoutMs = Math.Max(100, timeoutMs);
             var tcs = new TaskCompletionSource<T>(TaskCreationOptions.RunContinuationsAsynchronously);
+            int state = StatePending;
 
             mainThreadQueue.Enqueue(() =>
             {
-                try { tcs.SetResult(func()); }
-                catch (Exception ex) { tcs.SetException(ex); }
+                // Atomically transition Pending -> Running; if timeout already moved it to Expired,
+                // become a no-op so queued edits never execute late after returning timeout.
+                if (Interlocked.CompareExchange(ref state, StateRunning, StatePending) != StatePending)
+                    return;
+
+                try { tcs.TrySetResult(func()); }
+                catch (Exception ex) { tcs.TrySetException(ex); }
             });
 
             // Poll for completion. Besides the hard timeout, fail fast once the editor loop has
@@ -116,20 +143,48 @@ namespace UnityMCP.Editor
                 // busy running an earlier queued command - so the Editor is unfocused/suspended.
                 if (stalledMs > StallThresholdMs && !EditorApplication.isCompiling && !isDraining)
                 {
+                    int prev = Interlocked.CompareExchange(ref state, StateExpired, StatePending);
+                    if (prev == StateRunning && tcs.Task.IsCompleted)
+                        return await tcs.Task.ConfigureAwait(false);
+
+                    bool outcomeUnknown = prev == StateRunning;
                     LogThrottleHintOnce();
-                    throw new TimeoutException(
+                    if (outcomeUnknown)
+                    {
+                        throw new MainThreadTimeoutException(
+                            $"Unity Editor stalled while the command was already running on the main thread " +
+                            $"(no tick for {stalledMs / 1000f:0.#}s; outcomeUnknown=true). " +
+                            "Inspect scene and asset state before retrying.",
+                            outcomeUnknown: true);
+                    }
+                    throw new MainThreadTimeoutException(
                         $"Unity Editor appears unfocused or busy - its editor loop has not ticked for " +
-                        $"{stalledMs / 1000f:0.#}s, so the request could not run. Focus the Unity Editor " +
-                        "window (or set Preferences > General > Interaction Mode to 'No Throttling') and retry.");
+                        $"{stalledMs / 1000f:0.#}s, so the queued request was cancelled before executing. " +
+                        "Focus the Unity Editor window (or set Preferences > General > Interaction Mode to 'No Throttling') and retry.",
+                        outcomeUnknown: false);
                 }
 
-                if ((now - startUtc).TotalMilliseconds >= timeoutMs)
+                if ((now - startUtc).TotalMilliseconds >= effectiveTimeoutMs)
                 {
+                    int prev = Interlocked.CompareExchange(ref state, StateExpired, StatePending);
+                    if (prev == StateRunning && tcs.Task.IsCompleted)
+                        return await tcs.Task.ConfigureAwait(false);
+
+                    bool outcomeUnknown = prev == StateRunning;
                     LogThrottleHintOnce();
-                    throw new TimeoutException(
-                        $"Unity main thread did not run within {timeoutMs / 1000f:0.#}s. " +
-                        "The Editor is likely unfocused or compiling - focus the Unity Editor window " +
-                        "(or set Preferences > General > Interaction Mode to 'No Throttling') and retry.");
+                    if (outcomeUnknown)
+                    {
+                        throw new MainThreadTimeoutException(
+                            $"Command was still running on the Unity main thread when timeout elapsed after " +
+                            $"{effectiveTimeoutMs / 1000f:0.#}s (outcomeUnknown=true). " +
+                            "Inspect scene and asset state before retrying to avoid duplicate edits.",
+                            outcomeUnknown: true);
+                    }
+                    throw new MainThreadTimeoutException(
+                        $"Unity main thread did not run within {effectiveTimeoutMs / 1000f:0.#}s; the queued request " +
+                        "was cancelled before executing. The Editor is likely unfocused or compiling - focus the " +
+                        "Unity Editor window (or set Preferences > General > Interaction Mode to 'No Throttling') and retry.",
+                        outcomeUnknown: false);
                 }
             }
         }

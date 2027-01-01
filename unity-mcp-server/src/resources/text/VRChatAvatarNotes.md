@@ -2,20 +2,21 @@
 # VRChat Avatar 3.0 Notes
 
 ## Inspection First
-Use the read-only `inspect_avatar` tool before editing an avatar. Note that it inspects **Edit-mode** state (prior to NDMF / Modular Avatar / VRCFury / AAO build passes). It reports:
-- `playableLayers`: `customizeAnimationLayers`, `baseAnimationLayers` (Base, Additive, Gesture, Action, FX), and `specialAnimationLayers` (Sitting, TPose, IKPose) from `VRCAvatarDescriptor` — NOT just `Animator.runtimeAnimatorController`, which is usually empty on Avatars 3.0.
-- `writeDefaultsSummary`: checks per-controller `wdConsistency` (`AllOn`, `AllOff`, `Mixed`, `Empty`, `SdkDefaultOff`) and cross-layer mismatches. Built-in VRChat SDK default controllers (`vrc_AvatarV3*.controller`) have **100% WD-Off** states in `AnimatorController.layers` at runtime (`SdkDefaultOff`; raw YAML contains unreferenced legacy `m_WriteDefaultValues: 1` blocks). `customizeAnimationLayers = false` causes Unity/VRChat to ignore custom controllers completely.
-- `expressionParameters` & `syncedParameterBudgetSummary`: `syncedBitsUsed` / `maxSyncedBits` (256), using **NDMF `ParameterInfo.ForUI`** ground truth when NDMF is installed (matching MA Information, including `ModularAvatarMenuItem` auto-params and third-party NDMF providers), with a manual deduplicated fallback when NDMF is absent.
-- `performance`: SDK `AvatarPerformance` stats when available, or separate PC vs Android/Quest rank estimates (excluding `EditorOnly` objects).
-- `textureInfo`: deduplicated GPU memory estimate (`TextureUtil.GetStorageMemorySizeLong`) across all texture types (`Texture2D`, `Cubemap`, `RenderTexture`, `CustomRenderTexture`). `totalEstimatedMemoryMB` reports full assigned VRAM (matching bundle/SDK accounting), while `activeNonDormantMemoryMB` excludes static disabled lilToon module slots (which may still be toggled by `AnimationClip`s at runtime).
-- `plugins`: Modular Avatar 1.x component inventory and decoded VRCFury `[SerializeReference]` features (excluding `EditorOnly`).
+Use the read-only `inspect_avatar` tool before editing an avatar. It reports `inspectionMode` (`EditMode`, `PlayMode`, or `PrefabAsset`); Edit-mode and Prefab-asset inspections reflect pre-build state prior to NDMF / Modular Avatar / VRCFury / AAO passes. It reports:
+- `customExpressions`: whether `VRCAvatarDescriptor.customExpressions` is enabled (menus and parameters are inactive while `false`).
+- `playableLayers`: `customizeAnimationLayers`, `baseAnimationLayers` (Base, Additive, Gesture, Action, FX), and `specialAnimationLayers` (Sitting, TPose, IKPose) from `VRCAvatarDescriptor`, unwrapping `AnimatorOverrideController` to audit the underlying controller.
+- `writeDefaultsSummary`: checks per-controller `wdConsistency` (`AllOn`, `AllOff`, `Mixed`, `Empty`, `SdkDefaultOff`) and reports `hasMixedWithinController` separately from `hasCrossLayerMismatch`. Built-in VRChat SDK default controllers (`vrc_AvatarV3*.controller`) have **100% WD-Off** states in `AnimatorController.layers` at runtime (`SdkDefaultOff`; raw YAML contains unreferenced legacy `m_WriteDefaultValues: 1` blocks). `customizeAnimationLayers = false` causes Unity/VRChat to use SDK default layers instead of custom controllers.
+- `expressionParameters` & `syncedParameterBudgetSummary`: reports `bitWidth`, `flippedRepresentation`, `useCustomLerpDuration`, `customLerpDuration`, and separates the raw `descriptor` budget from the `ndmfPreview` subtotal (from **NDMF `ParameterInfo.ForUI`**, including a `ConflictHandler` conflict list). VRCFury and other non-NDMF generators are outside NDMF preview scope, so when VRCFury is present final built cost is reported as unknown until a processed build runs.
+- `performance`: SDK `AvatarPerformance` stats when available (with `sdkFallbackReason` when falling back), or separate PC vs Android/Quest partial rank estimates (excluding `EditorOnly` objects).
+- `textureInfo`: deduplicated renderer-material GPU memory estimate (`TextureUtil.GetStorageMemorySizeLong` with Bpp/mipmap/array fallback) across all texture types (`Texture2D`, `Cubemap`, `RenderTexture`, `CustomRenderTexture`). `totalEstimatedMemoryMB` covers assigned renderer-material slots (excluding non-renderer/animation-only textures), while `activeNonDormantMemoryMB` excludes static disabled lilToon module slots (which may still be toggled by `AnimationClip`s at runtime).
+- `plugins`: Modular Avatar 1.x component inventory and decoded VRCFury `[SerializeReference]` + legacy `config.features` entries (excluding `EditorOnly`).
 
 ## Synced Parameter Budget (256 bits)
 - `Bool`: **1 bit** (when synced)
-- `Int` (0–255): **8 bits**
-- `Float` (-1..1): **8 bits**
+- `Int`: **2–8 bits** (`bitWidth == 0` defaults to **8 bits**; clamped to `2..8` when synced)
+- `Float`: **2–8 bits** (`bitWidth == 0` defaults to **8 bits**; clamped to `2..8` when synced)
 - Unsynced (`NotSynced` / `networkSynced = false` / `localOnly = true`): **0 bits**
-- **Important (`internalParameter`)**: In Modular Avatar, `internalParameter = true` only sets `IsHidden = true` and renames the parameter per component instance — if synced (`!localOnly && syncType != NotSynced`), **it still consumes 1 or 8 synced bits** per instance.
+- **Important (`internalParameter`)**: In Modular Avatar, `internalParameter = true` only sets `IsHidden = true` and renames the parameter per component instance — if synced (`!localOnly && syncType != NotSynced`), **it still consumes its synced bits (1 or 2–8)** per instance.
 - Remember to combine `VRCExpressionParameters` synced bits **and** Modular Avatar / VRCFury generated synced parameters (deduplicating non-internal names) when estimating total budget.
 
 ## Official VRChat Performance Rank Limits (key metrics)
@@ -35,7 +36,8 @@ public class EditorCommand
 {
     public static object Execute()
     {
-        return VrcAvatarHelper.BackupAvatar(); // or BackupAvatar("MyAvatar")
+        // Safe hierarchy snapshot backup (external menu/parameter/controller/material assets stay shared)
+return VrcAvatarHelper.BackupAvatar(); // or BackupAvatar("MyAvatar")
     }
 }
 ```
@@ -44,7 +46,7 @@ public class EditorCommand
 All helpers use zero-compile-dependency reflection + `SerializedObject` + `Undo`.
 
 ```csharp
-// Add a Bool parameter to a VRCExpressionParameters asset
+// Add a Bool parameter to a VRCExpressionParameters asset (use bitWidth 2-8 for Int/Float)
 VrcAvatarHelper.SetParameter(
     "Assets/MyAvatar/Parameters.asset",
     "add",
@@ -53,7 +55,11 @@ VrcAvatarHelper.SetParameter(
         { "valueType", "Bool" },
         { "defaultValue", 0 },
         { "saved", true },
-        { "networkSynced", true }
+        { "networkSynced", true },
+        { "bitWidth", 1 },
+        { "flippedRepresentation", false },
+        { "useCustomLerpDuration", false },
+        { "customLerpDuration", 0f }
     });
 
 // Add a Toggle control to a VRCExpressionsMenu asset

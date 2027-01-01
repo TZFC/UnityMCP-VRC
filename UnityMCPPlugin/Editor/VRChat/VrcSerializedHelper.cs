@@ -41,6 +41,8 @@ namespace UnityMCP.VRChatUtils
             public bool IsPrefabAsset;
             public string PrefabPath;
             public bool Dirty;
+            public bool AssetSaved { get; private set; }
+            public bool SceneDirty { get; private set; }
 
             public void MarkDirty()
             {
@@ -52,13 +54,36 @@ namespace UnityMCP.VRChatUtils
                 if (!Dirty || Root == null) return;
                 if (IsPrefabAsset && !string.IsNullOrEmpty(PrefabPath))
                 {
-                    PrefabUtility.SaveAsPrefabAsset(Root, PrefabPath);
+                    PrefabUtility.SaveAsPrefabAsset(Root, PrefabPath, out bool success);
+                    if (!success)
+                        throw new InvalidOperationException($"PrefabUtility.SaveAsPrefabAsset failed for '{PrefabPath}'.");
+                    AssetSaved = true;
                 }
                 else if (Root.scene.IsValid())
                 {
                     EditorSceneManager.MarkSceneDirty(Root.scene);
+                    SceneDirty = true;
                 }
                 Dirty = false;
+            }
+
+            public void ApplyReceiptFields(IDictionary<string, object> target, GameObject targetObj = null)
+            {
+                if (target == null) return;
+                target["applied"] = true;
+                target["sceneDirty"] = SceneDirty;
+                target["assetSaved"] = AssetSaved;
+                target["isPrefabAsset"] = IsPrefabAsset;
+                if (IsPrefabAsset)
+                {
+                    target["instanceId"] = null;
+                    target["prefabAssetPath"] = PrefabPath;
+                    target["relativePath"] = targetObj != null ? GetRelativePath(Root, targetObj) : "";
+                }
+                else
+                {
+                    target["instanceId"] = (targetObj ?? Root) != null ? (object)(targetObj ?? Root).GetInstanceID() : null;
+                }
             }
 
             public void Dispose()
@@ -121,7 +146,7 @@ namespace UnityMCP.VRChatUtils
             string normalized = nameOrPath.Replace('\\', '/');
             string[] parts = normalized.Split('/');
 
-            GameObject current = null;
+            var rootMatches = new List<GameObject>();
             GameObject[] roots = scene.GetRootGameObjects();
             foreach (GameObject root in roots)
             {
@@ -129,12 +154,17 @@ namespace UnityMCP.VRChatUtils
                 if (!includeInactive && !root.activeInHierarchy) continue;
                 if (root.name == parts[0])
                 {
-                    current = root;
-                    break;
+                    rootMatches.Add(root);
                 }
             }
 
-            if (current == null)
+            if (rootMatches.Count > 1)
+            {
+                throw new InvalidOperationException(
+                    $"Root name '{parts[0]}' matched {rootMatches.Count} GameObjects; use '#<instanceId>'. Candidates: {FormatGameObjectCandidates(rootMatches)}.");
+            }
+
+            if (rootMatches.Count == 0)
             {
                 // Fallback: exact path match or unique name search across active scene
                 var matches = new List<GameObject>();
@@ -146,7 +176,12 @@ namespace UnityMCP.VRChatUtils
 
                 if (isPath)
                 {
-                    if (matches.Count >= 1) return matches[0];
+                    if (matches.Count == 1) return matches[0];
+                    if (matches.Count > 1)
+                    {
+                        throw new InvalidOperationException(
+                            $"GameObject path '{nameOrPath}' is ambiguous ({matches.Count} matches); use '#<instanceId>'. Candidates: {FormatGameObjectCandidates(matches)}.");
+                    }
                     throw new InvalidOperationException($"GameObject path '{nameOrPath}' not found in active scene.");
                 }
 
@@ -154,32 +189,64 @@ namespace UnityMCP.VRChatUtils
                 if (matches.Count > 1)
                 {
                     throw new InvalidOperationException(
-                        $"Name '{parts[0]}' matched {matches.Count} GameObjects; use full hierarchy path or '#<instanceId>'.");
+                        $"Name '{parts[0]}' matched {matches.Count} GameObjects; use full hierarchy path or '#<instanceId>'. Candidates: {FormatGameObjectCandidates(matches)}.");
                 }
                 string hint = includeInactive ? "" : " (pass includeInactive=true to include disabled objects)";
                 throw new InvalidOperationException($"GameObject '{nameOrPath}' not found in active scene.{hint}");
             }
 
+            GameObject current = rootMatches[0];
             for (int i = 1; i < parts.Length; i++)
             {
-                Transform next = null;
+                var childMatches = new List<GameObject>();
                 foreach (Transform child in current.transform)
                 {
                     if (child.name == parts[i] && (includeInactive || child.gameObject.activeInHierarchy))
                     {
-                        next = child;
-                        break;
+                        childMatches.Add(child.gameObject);
                     }
                 }
-                if (next == null)
+                if (childMatches.Count == 0)
                 {
                     throw new InvalidOperationException(
                         $"Path segment '{parts[i]}' not found under '{GetGameObjectPath(current)}'.");
                 }
-                current = next.gameObject;
+                if (childMatches.Count > 1)
+                {
+                    throw new InvalidOperationException(
+                        $"Path segment '{parts[i]}' under '{GetGameObjectPath(current)}' matched {childMatches.Count} siblings; use '#<instanceId>'. Candidates: {FormatGameObjectCandidates(childMatches)}.");
+                }
+                current = childMatches[0];
             }
 
             return current;
+        }
+
+        private static string FormatGameObjectCandidates(List<GameObject> matches)
+        {
+            var sb = new StringBuilder();
+            int limit = Math.Min(matches.Count, 10);
+            for (int i = 0; i < limit; i++)
+            {
+                if (i > 0) sb.Append(", ");
+                sb.Append($"'{GetGameObjectPath(matches[i])}' (#{matches[i].GetInstanceID()})");
+            }
+            if (matches.Count > limit) sb.Append($", ... (+{matches.Count - limit} more)");
+            return sb.ToString();
+        }
+
+        public static string GetRelativePath(GameObject root, GameObject target)
+        {
+            if (root == null || target == null) return "";
+            if (target == root) return "";
+            var parts = new List<string>();
+            Transform current = target.transform;
+            while (current != null && current != root.transform)
+            {
+                parts.Insert(0, current.name);
+                current = current.parent;
+            }
+            return current == root.transform ? string.Join("/", parts) : GetGameObjectPath(target);
         }
 
         private static void CollectMatchesRecursive(
@@ -311,23 +378,40 @@ namespace UnityMCP.VRChatUtils
             return false;
         }
 
-        public static List<Component> FindComponentsByTypeName(GameObject root, string typeName)
+        public static List<Component> FindComponentsByTypeName(
+            GameObject root,
+            string typeName,
+            bool recursive = false,
+            bool allowSubstring = false)
         {
             var result = new List<Component>();
             if (root == null || string.IsNullOrEmpty(typeName)) return result;
 
-            Component[] all = root.GetComponentsInChildren<Component>(true);
+            Component[] all = recursive
+                ? root.GetComponentsInChildren<Component>(true)
+                : root.GetComponents<Component>();
+
             foreach (Component comp in all)
             {
                 if (comp == null) continue;
-                string fullName = comp.GetType().FullName ?? comp.GetType().Name;
-                if (fullName.IndexOf(typeName, StringComparison.OrdinalIgnoreCase) >= 0)
+                Type t = comp.GetType();
+                string fullName = t.FullName ?? t.Name;
+                bool matched = allowSubstring
+                    ? fullName.IndexOf(typeName, StringComparison.OrdinalIgnoreCase) >= 0
+                    : (string.Equals(t.Name, typeName, StringComparison.Ordinal) ||
+                       string.Equals(fullName, typeName, StringComparison.Ordinal));
+                if (matched)
                     result.Add(comp);
             }
             return result;
         }
 
-        public static Component FindComponent(GameObject root, string typeName, int index = 0)
+        public static Component FindComponent(
+            GameObject root,
+            string typeName,
+            int index = -1,
+            bool recursive = false,
+            bool allowSubstring = false)
         {
             if (root == null) throw new ArgumentNullException(nameof(root));
 
@@ -340,17 +424,51 @@ namespace UnityMCP.VRChatUtils
                 }
                 if (own.Count == 0)
                     throw new InvalidOperationException($"GameObject '{root.name}' has no non-Transform components.");
-                if (index < 0 || index >= own.Count)
+                if (index < 0)
+                {
+                    if (own.Count > 1)
+                    {
+                        throw new InvalidOperationException(
+                            $"GameObject '{root.name}' has {own.Count} components; specify componentType or componentIndex. Candidates: {FormatComponentCandidates(own)}.");
+                    }
+                    return own[0];
+                }
+                if (index >= own.Count)
                     throw new ArgumentOutOfRangeException(nameof(index), $"Component index {index} out of range (0..{own.Count - 1}).");
                 return own[index];
             }
 
-            List<Component> matches = FindComponentsByTypeName(root, typeName);
+            List<Component> matches = FindComponentsByTypeName(root, typeName, recursive, allowSubstring);
             if (matches.Count == 0)
-                throw new InvalidOperationException($"No component matching '{typeName}' found under '{root.name}'.");
-            if (index < 0 || index >= matches.Count)
+            {
+                string scope = recursive ? $"under '{root.name}'" : $"on '{root.name}' (pass recursive=true to search children)";
+                throw new InvalidOperationException($"No component matching '{typeName}' found {scope}.");
+            }
+            if (index < 0)
+            {
+                if (matches.Count > 1)
+                {
+                    throw new InvalidOperationException(
+                        $"Component lookup '{typeName}' matched {matches.Count} components; pass an explicit componentIndex. Candidates: {FormatComponentCandidates(matches)}.");
+                }
+                return matches[0];
+            }
+            if (index >= matches.Count)
                 throw new ArgumentOutOfRangeException(nameof(index), $"Component index {index} out of range (found {matches.Count} matching '{typeName}').");
             return matches[index];
+        }
+
+        private static string FormatComponentCandidates(List<Component> matches)
+        {
+            var sb = new StringBuilder();
+            int limit = Math.Min(matches.Count, 10);
+            for (int i = 0; i < limit; i++)
+            {
+                if (i > 0) sb.Append(", ");
+                sb.Append($"[{i}] {matches[i].GetType().Name} on '{GetGameObjectPath(matches[i].gameObject)}' (comp #{matches[i].GetInstanceID()})");
+            }
+            if (matches.Count > limit) sb.Append($", ... (+{matches.Count - limit} more)");
+            return sb.ToString();
         }
 
         // ==================================================================
@@ -713,11 +831,13 @@ namespace UnityMCP.VRChatUtils
             string componentType,
             string propertyPath,
             object value,
-            int componentIndex = 0)
+            int componentIndex = -1,
+            bool recursive = false,
+            bool allowSubstring = false)
         {
             using (TargetContext context = ResolveTarget(target, includeInactive: true))
             {
-                Component comp = FindComponent(context.Root, componentType, componentIndex);
+                Component comp = FindComponent(context.Root, componentType, componentIndex, recursive, allowSubstring);
                 Undo.RecordObject(comp, "UnityMCP SetComponentProperty");
                 var so = new SerializedObject(comp);
                 so.Update();
@@ -730,15 +850,17 @@ namespace UnityMCP.VRChatUtils
 
                 so.Update();
                 SerializedProperty updated = ResolvePropertyPath(so, propertyPath);
-                return new Dictionary<string, object>
+                var receipt = new Dictionary<string, object>
                 {
                     { "target", target },
                     { "component", comp.GetType().FullName },
-                    { "componentPath", GetGameObjectPath(comp.gameObject) },
+                    { "componentInstanceId", context.IsPrefabAsset ? (object)null : comp.GetInstanceID() },
+                    { "componentPath", context.IsPrefabAsset ? GetRelativePath(context.Root, comp.gameObject) : GetGameObjectPath(comp.gameObject) },
                     { "property", propertyPath },
-                    { "newValue", ReadPropertyValue(updated, 2) },
-                    { "saved", true }
+                    { "newValue", ReadPropertyValue(updated, 2) }
                 };
+                context.ApplyReceiptFields(receipt, comp.gameObject);
+                return receipt;
             }
         }
 
@@ -860,6 +982,7 @@ namespace UnityMCP.VRChatUtils
             if (value == null)
             {
                 p.objectReferenceValue = null;
+                SyncGuidWrapperId(p, null);
                 return;
             }
             if (value is UnityEngine.Object directObj)
@@ -867,6 +990,7 @@ namespace UnityMCP.VRChatUtils
                 p.objectReferenceValue = directObj;
                 if (p.objectReferenceValue != directObj)
                     throw new InvalidOperationException($"Type mismatch assigning {directObj.GetType().Name} to field of type {p.type}.");
+                SyncGuidWrapperId(p, directObj);
                 return;
             }
 
@@ -874,6 +998,7 @@ namespace UnityMCP.VRChatUtils
             if (string.IsNullOrEmpty(refStr) || string.Equals(refStr, "null", StringComparison.OrdinalIgnoreCase))
             {
                 p.objectReferenceValue = null;
+                SyncGuidWrapperId(p, null);
                 return;
             }
 
@@ -897,6 +1022,61 @@ namespace UnityMCP.VRChatUtils
                 throw new InvalidOperationException(
                     $"Type mismatch: field '{p.propertyPath}' expects {p.type}, but '{refStr}' is {resolved.GetType().Name}.");
             }
+            SyncGuidWrapperId(p, resolved);
+        }
+
+        // VRCFury GuidWrapper stores both `objRef` and a serialized `id` string; GuidWrapper.SyncExt
+        // restores `objRef` from `id` whenever `objRef` is null. Keep `id` in sync whenever `objRef`
+        // is cleared or replaced so clearing/updating never snaps back to the old reference.
+        private static void SyncGuidWrapperId(SerializedProperty objRefProp, UnityEngine.Object newObj)
+        {
+            if (objRefProp == null || !string.Equals(objRefProp.name, "objRef", StringComparison.Ordinal))
+                return;
+
+            string path = objRefProp.propertyPath;
+            int lastDot = path.LastIndexOf('.');
+            if (lastDot <= 0) return;
+
+            string parentPath = path.Substring(0, lastDot);
+            SerializedProperty parent = objRefProp.serializedObject.FindProperty(parentPath);
+            if (parent == null) return;
+
+            SerializedProperty idProp = TryFindRelativeProperty(parent, "id");
+            if (idProp == null || idProp.propertyType != SerializedPropertyType.String) return;
+
+            if (newObj == null)
+            {
+                idProp.stringValue = "";
+                return;
+            }
+
+            // Prefer VRCFury's own VrcfObjectId.ObjectToId format when available.
+            string computedId = "";
+            try
+            {
+                Type vrcfIdType = FindType("VF.Utils.VrcfObjectId");
+                MethodInfo objectToId = vrcfIdType?.GetMethod("ObjectToId", BindingFlags.Public | BindingFlags.Static, null, new[] { typeof(UnityEngine.Object) }, null);
+                if (objectToId != null)
+                {
+                    computedId = objectToId.Invoke(null, new object[] { newObj }) as string ?? "";
+                }
+                else if (AssetDatabase.TryGetGUIDAndLocalFileIdentifier(newObj, out string guid, out long fileId) && !string.IsNullOrEmpty(guid))
+                {
+                    bool isMain = AssetDatabase.IsMainAsset(newObj);
+                    string assetPath = AssetDatabase.GetAssetPath(newObj) ?? "";
+                    computedId = isMain ? guid : $"{guid}:{fileId}";
+                    if (!string.IsNullOrEmpty(assetPath))
+                    {
+                        computedId += "|" + assetPath.Replace("|", "");
+                        if (!isMain) computedId += "|" + newObj.name.Replace("|", "");
+                    }
+                }
+            }
+            catch
+            {
+                computedId = "";
+            }
+            idProp.stringValue = computedId;
         }
 
         public static void SetEnumByName(SerializedProperty p, string enumName)
@@ -1146,8 +1326,13 @@ namespace UnityMCP.VRChatUtils
                 }
 
                 string[] allLines = text.Split('\n');
+                int end = allLines.Length;
+                if (end > 0 && allLines[end - 1].TrimEnd('\r').Length == 0)
+                {
+                    end--;
+                }
                 var tail = new List<string>();
-                for (int i = Math.Max(0, allLines.Length - maxLines); i < allLines.Length; i++)
+                for (int i = Math.Max(0, end - maxLines); i < end; i++)
                 {
                     tail.Add(allLines[i].TrimEnd('\r'));
                 }

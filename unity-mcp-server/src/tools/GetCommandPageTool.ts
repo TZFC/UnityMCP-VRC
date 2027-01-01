@@ -39,8 +39,9 @@ export class GetCommandPageTool implements Tool {
           },
           length: {
             type: "number",
-            description: `Maximum number of characters to return (default ${MAX_RESPONSE_CHARS}).`,
+            description: `Maximum number of characters to return (clamped to 1-${MAX_RESPONSE_CHARS}, default ${MAX_RESPONSE_CHARS}).`,
             minimum: 1,
+            maximum: MAX_RESPONSE_CHARS,
             default: MAX_RESPONSE_CHARS,
           },
         },
@@ -72,16 +73,17 @@ export class GetCommandPageTool implements Tool {
       );
     }
 
-    const offset = typeof args.offset === "number" ? args.offset : 0;
-    const length =
+    const offset = typeof args.offset === "number" ? Math.floor(args.offset) : 0;
+    const rawLength =
       typeof args.length === "number" ? args.length : MAX_RESPONSE_CHARS;
 
-    if (offset < 0) {
-      throw new McpError(ErrorCode.InvalidParams, "offset must be >= 0.");
+    if (!Number.isFinite(offset) || offset < 0) {
+      throw new McpError(ErrorCode.InvalidParams, "offset must be a finite number >= 0.");
     }
-    if (length < 1) {
-      throw new McpError(ErrorCode.InvalidParams, "length must be >= 1.");
+    if (!Number.isFinite(rawLength) || rawLength < 1) {
+      throw new McpError(ErrorCode.InvalidParams, "length must be a finite number >= 1.");
     }
+    const length = Math.min(MAX_RESPONSE_CHARS, Math.max(1, Math.floor(rawLength)));
 
     const page = getPage(args.token, offset, length);
     if (!page) {

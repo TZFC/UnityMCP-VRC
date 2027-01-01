@@ -1,6 +1,6 @@
 {
   "name": "UnityMCP",
-  "version": "0.1.0",
+  "version": "1.1.0",
   "description": "MCP for talking with Unity Editor via a Unity plugin + an MCP server",
   "private": true,
   "type": "module",

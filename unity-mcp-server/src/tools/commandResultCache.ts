@@ -68,8 +68,12 @@ export function getPage(
   if (!entry) return null;
 
   const total = entry.fullText.length;
-  const start = Math.max(0, Math.min(offset, total));
-  const end = Math.min(start + Math.max(0, length), total);
+  const start = Math.max(0, Math.min(Math.floor(offset), total));
+  const clampedLength = Math.min(
+    MAX_RESPONSE_CHARS,
+    Math.max(1, Number.isFinite(length) ? Math.floor(length) : MAX_RESPONSE_CHARS),
+  );
+  const end = Math.min(start + clampedLength, total);
   return {
     chunk: entry.fullText.slice(start, end),
     total,
@@ -93,7 +97,7 @@ export function formatPage(token: string, page: Page): string {
   ];
   if (nextOffset < total) {
     footer.push(
-      `More available: call get_command_page { token: "${token}", offset: ${nextOffset} }.`,
+      `More available: call get_command_page { token: "${token}", offset: ${nextOffset}, comment: "Fetch next page" }.`,
     );
   } else {
     footer.push("[end of result] no more pages.");
